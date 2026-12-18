@@ -6,3 +6,9 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+
+.env*
+.next/
+node_modules/
+*.tsbuildinfo
+next-env.d.ts
