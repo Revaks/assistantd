@@ -8,6 +8,10 @@ def main():
     parser = argparse.ArgumentParser(prog='assistant')
     sub = parser.add_subparsers(required=True,dest='method')
     sub.add_parser('list')
+    sub.add_parser('audit')
+    at = sub.add_parser('at')
+    at.add_argument('at', help='ISO 8601 timestamp with UTC offset')
+    at.add_argument('text')
     add = sub.add_parser('add')
     add.add_argument('after')
     add.add_argument('text')
@@ -17,6 +21,8 @@ def main():
         if name == 'snooze':
             p.add_argument('after')
     args = vars(parser.parse_args())
+    if args['method'] == 'at':
+        args['method'] = 'add'
     request = dict(jsonrpc='2.0',id=1,method=args.pop('method'),params=args)
     try:
         with socket.socket(socket.AF_UNIX) as s:

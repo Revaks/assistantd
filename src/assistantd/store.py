@@ -14,14 +14,23 @@ class Store:
                 status TEXT DEFAULT 'pending', notified_at TEXT,
                 snooze_count INTEGER DEFAULT 0, misfire INTEGER DEFAULT 0);
             CREATE INDEX IF NOT EXISTS schedule ON reminders(status,due);
+            CREATE TABLE IF NOT EXISTS audit(
+                id INTEGER PRIMARY KEY, occurred TEXT NOT NULL,
+                event TEXT NOT NULL, reminder INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS outbox(
-                id INTEGER PRIMARY KEY, reminder INTEGER, generation INTEGER,
+                id INTEGER PRIMARY KEY AUTOINCREMENT, reminder INTEGER, generation INTEGER,
                 status TEXT DEFAULT 'pending', UNIQUE(reminder,generation));
         ''')
+
+    def record(self, event, key, now):
+        self.db.execute('INSERT INTO audit(occurred,event,reminder) VALUES(?,?,?)',
+                        (stamp(now), event, key))
 
     def command(self, method, params, now=None):
         now = now or datetime.now(UTC)
         sql = self.db.execute
+        if method == 'audit':
+            return [dict(row) for row in sql('SELECT * FROM audit ORDER BY id DESC LIMIT 100')]
         if method == 'list':
             return [dict(row) for row in sql('SELECT * FROM reminders ORDER BY due')]
         with self.db:
@@ -29,8 +38,17 @@ class Store:
                 text = params['text']
                 if not isinstance(text, str) or not 0 < len(text.strip()) <= 500 or '\0' in text:
                     raise ValueError('invalid reminder')
-                due = stamp(now + duration(params['after']))
-                return sql('INSERT INTO reminders(text,due) VALUES(?,?)', (text.strip(), due)).lastrowid
+                if ('at' in params) == ('after' in params):
+                    raise ValueError('expected at or after')
+                if 'at' in params:
+                    due = stamp(datetime.fromisoformat(params['at']))
+                    if due <= stamp(now):
+                        raise ValueError('expected future time')
+                else:
+                    due = stamp(now + duration(params['after']))
+                key = sql('INSERT INTO reminders(text,due) VALUES(?,?)', (text.strip(), due)).lastrowid
+                self.record(method, key, now)
+                return key
             if method not in ('snooze', 'done', 'cancel'):
                 raise ValueError('unknown method')
             key = params['id']
@@ -46,6 +64,7 @@ class Store:
             if not updated.rowcount:
                 raise ValueError('inactive reminder')
             sql("DELETE FROM outbox WHERE reminder=? AND status='pending'", (key,))
+            self.record(method, key, now)
             return key
 
     def reconcile(self, now):
@@ -53,6 +72,7 @@ class Store:
         with self.db:
             rows = sql("SELECT * FROM reminders WHERE status='pending' AND due<=?", (stamp(now),)).fetchall()
             for row in rows:
+                self.record('notified', row['id'], now)
                 late = row['due'] < stamp(now - timedelta(seconds=60))
                 sql("UPDATE reminders SET status='notified',notified_at=?,misfire=? WHERE id=?", (stamp(now),late,row['id']))
                 sql('INSERT INTO outbox(reminder,generation) VALUES(?,?)', (row['id'],row['snooze_count']))
@@ -62,4 +82,8 @@ class Store:
 
     def finish(self, key, sent):
         with self.db:
-            self.db.execute('UPDATE outbox SET status=? WHERE id=?', ('sent' if sent else 'dead',key))
+            status = 'sent' if sent else 'dead'
+            row = self.db.execute("UPDATE outbox SET status=? WHERE id=? AND status='pending' RETURNING reminder",
+                                  (status, key)).fetchone()
+            if row:
+                self.record(status, row['reminder'], datetime.now(UTC))
