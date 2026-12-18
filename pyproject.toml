@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+[project]
+name = "assistantd"
+version = "0.1.0"
+requires-python = ">=3.12"
+[project.scripts]
+assistantd = "assistantd.daemon:main"
+assistant = "assistantd.cli:main"
+[tool.setuptools]
+packages = ["assistantd"]
+package-dir = {"" = "src"}
