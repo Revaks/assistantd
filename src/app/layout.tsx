@@ -1,13 +1,17 @@
-import "@fontsource-variable/manrope";
+import type { Metadata } from "next";
+import type { ReactNode } from "react";
 import "./globals.css";
-export const metadata = {
-  title: "assistantd — Напоминания",
-  description: "Локальный помощник для напоминаний и таймеров",
+
+export const metadata: Metadata = {
+  title: "assistantd — панель управления",
+  description:
+    "Локальный автономный ИИ-ассистент: напоминания, outbox с ретраями, аудит, doctor. Веб-стенд Этапа 1.",
 };
-export default function Layout({ children }: { children: React.ReactNode }) {
+
+export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="ru">
-      <body>{children}</body>
+      <body className="antialiased">{children}</body>
     </html>
   );
 }

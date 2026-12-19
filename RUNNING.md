@@ -1,39 +1,75 @@
-# assistantd — первый вертикальный срез
+# Запуск веб-стенда Этапа 1
 
-Ранний Python-срез: напоминания, Unix-сокет JSON-RPC, CLI и доставка через `notify-send`. Это ещё не полный Этап 1 из спецификации и плана — YAML-конфиг, Telegram, HTTP API, ретраи outbox и остальные задачи плана пока не реализованы.
+`assistantd` — локальный автономный ассистент. Python-демон живёт в `src/assistantd/`, этот каталог — веб-панель + встроенное эталонное ядро на TypeScript, которое повторяет контракты Этапа 1 из плана (`docs/superpowers/plans/2026-12-19-local-assistant-stage1.md`).
 
-## Автономная часть (Linux, Python 3.12+, systemd --user)
+## Требования
 
-Запускать от обычного пользователя. Для оповещений нужен `notify-send` из libnotify и работающий сервер уведомлений в пользовательской сессии.
+* Node.js 22+
+* PostgreSQL — опционально. Без `DATABASE_URL` встроенное ядро работает в памяти процесса.
+
+## Установка
 
 ```sh
-V=$HOME/.local/share/assistantd/venv
-python3 -m venv "$V"
-"$V/bin/pip" install .
-mkdir -p ~/.config/systemd/user
-install -m644 assistantd.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now assistantd
-"$V/bin/assistant" add 10m 'Сделать перерыв'
-"$V/bin/assistant" list
-# Подставьте номер из списка
-"$V/bin/assistant" snooze 1 5m
-"$V/bin/assistant" done 1
+npm ci
+npx drizzle-kit push # только при наличии DATABASE_URL, см. .env.example
+npm run build
+npm run start -- -H 127.0.0.1 -p 3000
 ```
 
-`cancel ID` отменяет напоминание. Время в списке — UTC. База: `$XDG_STATE_HOME/assistantd/state.db` (по умолчанию `~/.local/state/assistantd/state.db`). Только демон открывает базу. Сокет: `$XDG_RUNTIME_DIR/assistantd/control.sock`. При старте обрабатываются пропущенные напоминания. `notified` означает постановку в очередь, не подтверждение получения. После неудачной попытки desktop запись остаётся в outbox как dead. После сбоя между отправкой и фиксацией возможен повтор.
+`npm run start` и `npm run dev` запускают `server.mjs`: он определяет реальный TCP peer IP (`req.socket.remoteAddress`) и передаёт его во внутренний заголовок, перезаписывая всё, что прислал клиент. `X-Forwarded-For` для CIDR-allowlist не используется.
 
-Тесты: `PYTHONPATH=src python3 -m unittest discover -s tests -v`.
+Проверки разработки:
 
-## Календарь и журнал
+```sh
+npx next typegen
+npx tsc --noEmit
+npm run lint
+npm run build
+```
 
-`assistant at 2030-05-01T09:30:00+03:00 'Совещание'` создаёт напоминание на будущий момент. Обязательно указать смещение или Z. Метод сокета `add` принимает ровно одно из полей `at` и `after`. `assistant audit` показывает последние 100 событий (метод `audit`): действие, время UTC, ID напоминания. Текст в журнал не копируется. При обновлении существующей БД таблица добавляется автоматически; старые события не восстанавливаются. Автоматическая очистка журнала пока не настроена.
+## Режимы
 
-## Необязательная панель Next.js
+| Режим | Состояние | Включение |
+|-------|-----------|-----------|
+| Встроенное ядро (стенд) | PostgreSQL при `DATABASE_URL`, иначе память | по умолчанию |
+| Демон (Unix-сокет) | напоминания и outbox — в SQLite демона; PostgreSQL не используется | `ASSISTANTD_SOCKET=/run/user/1000/assistantd/control.sock` + `ASSISTANTD_WEB_TOKEN` (≥ 32 символов) |
 
-Node.js 22+, PostgreSQL. Укажите DATABASE_URL в .env, затем `npm ci`, `npx drizzle-kit push`, `npm run build`, `npm run start -- -H 127.0.0.1`. Откройте http://127.0.0.1:3000. По умолчанию каждая сессия получает отдельные примеры в PostgreSQL. В этом режиме проверка срока выполняется при обращении к панели, а браузерные уведомления требуют разрешения и открытой вкладки. Это не замена автономной доставке.
+В режиме демона проверка `ASSISTANTD_WEB_TOKEN` fail-closed: если переменная не задана или короче 32 символов, вызовы панели отклоняются. Встроенное хранилище в этом режиме держит только policy и аудит HTTP-панели.
 
-Для управления реальными напоминаниями установите обновлённый Python-пакет и перезапустите демон. Запускайте панель под тем же пользователем, только на loopback. Перед запуском задайте ASSISTANTD_SOCKET (абсолютный путь к control.sock) и ASSISTANTD_WEB_TOKEN (случайный секрет, например результат `openssl rand -hex 32`, не менее 32 символов). Токен вводится в панели и хранится в памяти вкладки до перезагрузки. При указанном сокете автоматического перехода на демонстрационные данные нет. Не публикуйте панель в сети: это локальный клиент, а не защищённый сетевой API из плана.
+Токен веб-панели вводится в разделе «Конфиг» / «Режим демона» и хранится только в памяти вкладки; сервер сравнивает его через `timingSafeEqual`.
+
+## Доступ и безопасность
+
+* Панель (`/`, `/api/control`, `/api/events`) по умолчанию доступна только с loopback. Удалённый доступ к панели — только явным `ASSISTANTD_ALLOW_REMOTE_PANEL=1`; для удалённого управления предназначен HTTP API `/api/rpc`.
+* `POST /api/rpc` — сетевой JSON-RPC 2.0 из §10.5. По умолчанию выключен (`network.http.enabled=false`); включается через `config.apply`/policy. Аутентификация — `Authorization: Bearer <token>`; токен берётся из `ASSISTANTD_API_TOKEN` или генерируется ядром и выдаётся только loopback-панели методом `system.api_token`.
+* Ответы HTTP API: `401` без/с неверным токеном, `403` при IP вне `allowed_cidrs`, `429` после `max_failed_auth` неудачных попыток, `413` при теле больше 64 KiB. CIDR проверяется по реальному peer IP из `server.mjs`, поэтому подделка `X-Forwarded-For` не помогает.
+* Тела запросов и параметры редактируются в аудите; значения токенов в аудит и ошибки не попадают.
+
+Пример:
+
+```sh
+# получить токен из loopback-панели (нужна cookie сессии)
+curl -s -c cookies.txt http://127.0.0.1:3000/api/control >/dev/null
+curl -s -b cookies.txt -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"system.api_token","params":{}}' \
+  http://127.0.0.1:3000/api/control
+
+curl -s -X POST http://127.0.0.1:3000/api/rpc \
+  -H 'authorization: Bearer <token>' \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"reminders.add","params":{"text":"перерыв","in":"10m"}}'
+```
+
+Методы: `system.status`, `system.methods`, `system.paths`, `system.probe`, `system.api_token`, `system.selftest`, `system.fault`, `system.simulate`, `system.alert`, `system.shutdown`, `doctor`, `reminders.add|list|done|cancel|snooze`, `outbox.list|retry`, `audit.list`, `events.list`, `config.get|apply|reload`, `housekeeping.run`.
+
+Коды JSON-RPC: `-32700` (parse), `-32600` (invalid request), `-32601` (method not found), `-32602` (invalid params), `-32603` (internal), `-32001` (not found), `-32002` (policy/authentication denied), `-32003` (transport unavailable).
+
+## Чего здесь сознательно нет
+
+* Telegram — только исходящая доставка `sendMessage` и проверка `getMe` в `doctor`; входящий polling, команды и callback-кнопки не реализованы (это задача Python-демона по плану).
+* `run_script` / `systemctl` / песочница / systemd watchdog остаются за Python-демоном: веб-стенд не выполняет shell.
+* Нет Jest/Vitest-раннера: 22 selftest-кейса запускаются в панели (раздел «Система») или через RPC `system.selftest`.
+* Панель не публикуется в сеть: HTTP API по умолчанию выключен, панель ограничена loopback.
 
 ## Что дальше
 
@@ -41,5 +77,6 @@ Node.js 22+, PostgreSQL. Укажите DATABASE_URL в .env, затем `npm ci
 
 - [Дизайн и спецификация](docs/superpowers/specs/2026-12-19-local-assistant-design.md)
 - [План реализации — Этап 1](docs/superpowers/plans/2026-12-19-local-assistant-stage1.md)
+- [Статус веб-стенда и замечания](docs/STAGE1-WEB-STATUS.md)
 
-Telegram, сетевой HTTP RPC, конфигурация, полный аудит и ретраи outbox пока не реализованы.
+Telegram-команды, сетевой HTTP RPC в Python-демоне, конфигурация, полный аудит и ретраи Python-демона пока не реализованы — это Tasks 1–15 плана.
