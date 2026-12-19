@@ -4,14 +4,15 @@
 Однофайловый инструмент без сторонних зависимостей:
 
   pack    собрать самодостаточный пакет исполнителя и изолированный worktree
+  publish опубликовать пакет в ветке packets — исполнитель открывает его по ссылке
   import  безопасно принять результат: архив из веб-чата или готовый worktree
   verify  ворота: объём изменений, секреты и персональные данные, тесты
   ship    commit + push + PR с отчётом о проверке
   merge   смержить PR по явной команде пользователя и убрать worktree
   status  таблица «задача → ветка → PR → состояние»
 
-Сам ничего не отправляет внешним моделям: исполнителем бывает веб-чат (архив
-вкладывает человек), локальный CLI-агент или сабагент. Читает недоверенные
+Сам ничего не отправляет внешним моделям: исполнителем бывает модель в веб-чате
+(пакет открывает по ссылке, архив вкладывает человек), локальный CLI-агент или сабагент. Читает недоверенные
 архивы, поэтому запускается в изолированном режиме:
 
   python3 -I tools/agentflow/agentflow.py <команда> ...
@@ -25,7 +26,9 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 import zipfile
 from collections import Counter
 from dataclasses import dataclass
@@ -37,6 +40,7 @@ WORKTREES = REPO / '.worktrees'
 PLAN = 'docs/superpowers/plans/2026-12-19-local-assistant-stage1.md'
 SPEC = 'docs/superpowers/specs/2026-12-19-local-assistant-design.md'
 ISSUE_LABEL = 'agent-task'
+PACKETS_BRANCH = 'packets'
 TOKEN_BUDGET = 80_000
 MAX_PACKET_FILE = 300_000
 MAX_CHANGED = 400
@@ -81,11 +85,20 @@ BRIEF_RULES = (
 WEB_WHERE = ('Вам передан архив `packet.zip`. Внутри: `BRIEF.md` (этот файл), выдержки из плана в `plan/`, '
              'выдержки из спецификации в `spec/` и нужные файлы проекта в их репозиторных путях. Других файлов '
              'проекта у вас нет — не выдумывайте их содержимое, а перечислите в `RESULT.md`, чего не хватило.')
+LINK_WHERE = ('Работайте в своём рабочем каталоге. Пакет задачи опубликован в репозитории проекта: каталог `issue-{n}` '
+              f'ветки `{PACKETS_BRANCH}`. Открывайте файлы только по ссылкам из раздела 2 — каждая ведёт на '
+              'небольшой файл; остальной репозиторий читать не нужно, это расходует лимит.')
 RESULT_CONTRACT = {
-    True: ('Верните архив `result-issue-{n}.zip`: новые и изменённые файлы в исходных путях репозитория '
-           'и `RESULT.md` в корне. Если интерфейс скачивает весь проект целиком — допустимо, неизменённые '
-           'файлы будут отброшены автоматически.'),
-    False: 'Оставьте изменения в рабочем каталоге незакоммиченными и запишите отчёт в файл `RESULT.md` в его корне (в коммит он не попадёт).',
+    'zip': ('Верните архив `result-issue-{n}.zip`: новые и изменённые файлы в исходных путях репозитория '
+            'и `RESULT.md` в корне. Если интерфейс скачивает весь проект целиком — допустимо, неизменённые '
+            'файлы будут отброшены автоматически.'),
+    'link': ('Верните результат **текстом в ответе**. Для каждого нового и изменённого файла — отдельный блок:\n\n'
+             '```\n===== ФАЙЛ: путь/в/репозитории =====\n<полное содержимое файла целиком, без markdown-ограждений>\n'
+             '===== КОНЕЦ ФАЙЛА =====\n```\n\n'
+             'Файл `RESULT.md` приведите в том же формате. Неизменённые файлы не повторяйте. '
+             'Если интерфейс позволяет скачать архив — приложите его с теми же файлами в исходных путях.'),
+    'local': ('Оставьте изменения в рабочем каталоге незакоммиченными и запишите отчёт в файл `RESULT.md` '
+              'в его корне (в коммит он не попадёт).'),
 }
 RESULT_TEMPLATE = (
     '# RESULT — issue #{n}',
@@ -126,9 +139,9 @@ def tail(text, count=30):
     return '\n'.join(lines[-count:]) if lines != [''] else ''
 
 
-def run(cmd, cwd=None, check=True, timeout=None, env=None):
+def run(cmd, cwd=None, check=True, timeout=None, env=None, input=None):
     try:
-        done = subprocess.run([str(c) for c in cmd], cwd=cwd, check=False, timeout=timeout, env=env,
+        done = subprocess.run([str(c) for c in cmd], cwd=cwd, check=False, timeout=timeout, env=env, input=input,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
     except subprocess.TimeoutExpired:
         raise Fail(f'превышено время ожидания ({timeout}s): {" ".join(map(str, cmd))}')
@@ -345,7 +358,8 @@ def _is_example(kind, match, line):
         return any(word in lower for word in ('example', 'test', 'placeholder', 'xxxx', 'your-', 'change', 'dummy', 'sample', 'fake')) \
             or value.startswith(('$', '<', '{'))
     if kind == 'hex':
-        return bool(re.search(r'(?i)sha-?256|sha-?1\b|checksum|digest|integrity', line)) or len(set(value)) < 3
+        in_link = bool(re.search(r'github\.com/\S+/(blob|tree|commit)/$', line[:match.start()]))
+        return in_link or bool(re.search(r'(?i)sha-?256|sha-?1\b|checksum|digest|integrity', line)) or len(set(value)) < 3
     if kind == 'tgid':
         return value == '100000001' or len(set(value)) == 1
     if kind == 'ip':
@@ -375,7 +389,12 @@ def scan_text(path, text):
     found = []
     for number, line in enumerate(text.split('\n'), 1):
         found += scan_line(path, number, line)
-    return found
+    return dedupe(found)
+
+
+def dedupe(found):
+    """Убрать повторные одинаковые срабатывания, сохранив порядок."""
+    return list(dict.fromkeys(found))
 
 
 # --- приём результата -----------------------------------------------------------
@@ -643,34 +662,50 @@ def expected_for(labels):
     return 'Ожидается: ' + ('; '.join(notes) or 'команды из текста задачи выполнены') + '; критерии готовности из текста задачи выполнены.'
 
 
-def render_brief(c, web):
+def render_brief(c, mode):
+    """mode: local — worktree, zip — архив вкладывает человек, link — пакет опубликован в репозитории."""
     def doc(kind, key):
-        if web:
+        if mode == 'zip':
             return f'`{kind}/{key}.md`'
-        a, b = c['ranges'][(kind, key)]
-        return f'`{PLAN if kind == "plan" else SPEC}`, строки {a}–{b}'
+        if mode == 'link':
+            return f'[{kind}/{key}.md]({c["packet_url"]}/{kind}/{key}.md)'
+        start, end = c['ranges'][(kind, key)]
+        return f'`{PLAN if kind == "plan" else SPEC}`, строки {start}–{end}'
+
+    def previous():
+        if mode == 'zip':
+            return '`PREVIOUS_RESULT.md`'
+        if mode == 'link':
+            return f'[PREVIOUS_RESULT.md]({c["packet_url"]}/PREVIOUS_RESULT.md)'
+        return f'`{c["previous_path"]}`'
 
     n = c['number']
     read = [f'План: цель, архитектура, стек, Global Constraints и Review Focus — {doc("plan", "header")}.']
     if c.get('previous'):
-        report = '`PREVIOUS_RESULT.md`' if web else f'`{c["previous_path"]}`'
-        read.insert(1, f'Отчёт предыдущего исполнителя — часть задачи уже сделана, не переделывайте её, а продолжайте '
-                       f'с незаконченного: {report}.')
+        read.insert(1, 'Отчёт предыдущего исполнителя — часть задачи уже сделана, не переделывайте её, а продолжайте '
+                       f'с незаконченного: {previous()}.')
     read += [f'План, Task {t} — {doc("plan", f"task-{t}")}.' for t in c['tasks']]
     if ('plan', 'dod') in c['ranges']:
         read.append(f'План, Stage 1 Definition of Done — {doc("plan", "dod")}.')
     read += [f'Спека, §{key.removeprefix("section-").replace("-", "–§")} — {doc("spec", key)}.' for key in c['spec']]
-    where = WEB_WHERE if web else (
-        f'Единственный каталог, который можно менять: `{c["worktree"]}` — изолированный git worktree '
-        f'в ветке `{c["branch"]}`; файлы проекта лежат в нём в обычных путях.')
+    if mode == 'link':
+        read.append(f'Файлы проекта ({len(c["file_links"])}): '
+                    + ', '.join(f'[{name}]({url})' for name, url in c['file_links']) + '.')
+    where = {
+        'zip': WEB_WHERE,
+        'link': LINK_WHERE.format(n=n),
+    }.get(mode, f'Единственный каталог, который можно менять: `{c["worktree"]}` — изолированный git worktree '
+                f'в ветке `{c["branch"]}`; файлы проекта лежат в нём в обычных путях.')
+    network = ('кроме открытия ссылок из этого брифа и установки зависимостей' if mode == 'link'
+               else 'кроме установки зависимостей в `.venv` или `node_modules` внутри каталога')
+    place = {'zip': 'в распакованном каталоге проекта', 'link': 'в своём рабочем каталоге проекта'}.get(mode)
     lines = [
         f'# Задача #{n}: {c["title"]}', '',
         'Вы — исполнитель этой задачи в проекте `assistantd`. Работайте строго по брифу и не расширяйте объём.', '',
         '## 1. Где работать', '', where, '',
-        'Запрещено: выходить за пределы этого каталога; выполнять `git commit`, `git push`, менять ветки '
-        '(шаги «Commit» в плане пропускайте — коммит и PR делает конвейер); обращаться к сети, кроме установки '
-        'зависимостей в `.venv` или `node_modules` внутри каталога; добавлять личные данные, токены, пароли, '
-        'пути вида `/home/<имя>`.', '',
+        'Запрещено: выходить за пределы рабочего каталога; выполнять `git commit`, `git push`, менять ветки '
+        '(шаги «Commit» в плане пропускайте — коммит и PR делает конвейер); обращаться к сети, '
+        f'{network}; добавлять личные данные, токены, пароли, пути вида `/home/<имя>`.', '',
         '## 2. Прочитать сначала', '',
         *[f'{k}. {item}' for k, item in enumerate(read, 1)], '',
         '## 3. Объём', '',
@@ -679,15 +714,15 @@ def render_brief(c, web):
         f'Задачи плана в этом куске: {", ".join(f"Task {t}" for t in c["tasks"]) or "не выделены — ориентируйтесь на текст задачи ниже"}.', '',
         '## 4. Жёсткие ограничения', '', *BRIEF_RULES, '',
         '## 5. Критерий готовности', '',
-        ('Выполните команды в распакованном каталоге проекта' if web else 'Выполните команды')
-        + ' и приведите их вывод в `RESULT.md`:', '', '```sh', *c['commands'], '```', '',
+        f'Выполните команды{(" " + place) if place else ""} и приведите их вывод в `RESULT.md`:', '',
+        '```sh', *c['commands'], '```', '',
         c['expected'], '',
         '## 6. Порядок работы', '',
         'Выполняйте задачи плана по порядку. После каждой задачи прогоняйте тесты и дописывайте итог в `RESULT.md`. '
         'Если понимаете, что не успеваете выполнить всё, остановитесь на границе задачи и честно опишите, что осталось. '
         'Никогда не ослабляйте и не удаляйте тест, чтобы получить зелёный результат.', '',
         '## 7. Результат', '',
-        RESULT_CONTRACT[web].format(n=n), '',
+        RESULT_CONTRACT[mode].format(n=n), '',
         '```markdown', *[row.format(n=n) for row in RESULT_TEMPLATE], '```', '',
         '## 8. Исходная формулировка задачи', '', c['body'], '',
     ]
@@ -705,6 +740,80 @@ def render_packet_text(packet):
         fence = '`' * max(3, 1 + max((len(run) for run in re.findall(r'`+', text)), default=0))
         chunks.append(f'\n\n===== ФАЙЛ: {rel} =====\n{fence}\n{text}\n{fence}')
     return ''.join(chunks) + '\n'
+
+
+def write_tree(root, files):
+    shutil.rmtree(root, ignore_errors=True)
+    for name, data in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data if isinstance(data, bytes) else data.encode())
+
+
+def repo_parts(remote):
+    """(адрес на github.com, адрес raw) репозитория из адреса remote."""
+    head = re.match(r'(?:git@github\.com:|https?://(?:www\.)?github\.com/)([^/]+/[^/]+?)(?:\.git)?/?$', remote.strip())
+    if not head:
+        raise Fail(f'не удалось понять адрес репозитория: {remote.strip()}')
+    return f'https://github.com/{head[1]}', f'https://raw.githubusercontent.com/{head[1]}'
+
+
+def repo_urls():
+    return repo_parts(run(['git', 'remote', 'get-url', 'origin'], cwd=REPO).stdout)
+
+
+def file_links(changed, linked, packet_url, web, base):
+    """Ссылки для брифа: изменённые в ветке файлы — из пакета, остальные — на фиксацию base."""
+    links = [(name, f'{packet_url}/{name}') for name in changed]
+    if len(linked) <= 15:
+        return links + [(name, f'{web}/blob/{base}/{name}') for name in linked]
+    groups = Counter(name.rsplit('/', 1)[0] for name in linked)
+    return links + [(f'{folder}/ ({count} файлов)', f'{web}/tree/{base}/{folder}') for folder, count in sorted(groups.items())]
+
+
+def rewrite_packets(directory, source=None, message=''):
+    """Заменить каталог в ветке packets (без source — удалить), не трогая текущий checkout; вернуть коммит."""
+    run(['git', 'fetch', '--quiet', 'origin', PACKETS_BRANCH], cwd=REPO, check=False)
+    parent = run(['git', 'rev-parse', '--verify', '--quiet', f'origin/{PACKETS_BRANCH}'], cwd=REPO, check=False).stdout.strip()
+    git_dir = run(['git', 'rev-parse', '--absolute-git-dir'], cwd=REPO).stdout.strip()
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / 'index'))
+        plumbing = ['git', f'--git-dir={git_dir}', f'--work-tree={tmp}']
+        run([*plumbing, 'read-tree', parent or '--empty'], cwd=tmp, env=env)
+        old = [name for name in run([*plumbing, 'ls-files', '-z', '--', directory], cwd=tmp, env=env).stdout.split('\0') if name]
+        if old:
+            run([*plumbing, 'update-index', '--force-remove', '-z', '--stdin'], cwd=tmp, env=env, input='\0'.join(old) + '\0')
+        if source:
+            shutil.copytree(source, Path(tmp) / directory)
+            run([*plumbing, 'add', '--force', '--', directory], cwd=tmp, env=env)
+        tree = run([*plumbing, 'write-tree'], cwd=tmp, env=env).stdout.strip()
+        commit = run([*plumbing, 'commit-tree', tree, '-m', message, *(['-p', parent] if parent else [])],
+                     cwd=tmp, env=env).stdout.strip()
+    run(['git', 'update-ref', f'refs/heads/{PACKETS_BRANCH}', commit], cwd=REPO)
+    run(['git', 'push', '--quiet', 'origin', f'{PACKETS_BRANCH}:{PACKETS_BRANCH}'], cwd=REPO)
+    return commit
+
+
+def url_has_text(url, needle):
+    """Правда, если url отдаёт текст с needle; несколько попыток из-за кэша."""
+    for attempt in range(3):
+        try:
+            request = urllib.request.Request(url, headers={'User-Agent': 'agentflow'})
+            with urllib.request.urlopen(request, timeout=15) as response:
+                if needle in response.read().decode('utf-8', errors='replace'):
+                    return True
+        except OSError:
+            pass
+        time.sleep(3)
+    return False
+
+
+def link_prompt(number, url):
+    return (f'Ты — исполнитель задачи #{number} проекта assistantd. Открой по ссылке бриф задачи: {url}. В нём — '
+            'задание, критерий готовности и ссылки на небольшие выдержки из плана, спецификации и нужные файлы '
+            'проекта; читай только их. Выполни задачу строго по брифу, ничего не добавляя сверх объёма. Результат '
+            'верни так, как описано в разделе 7 брифа. Если не успеваешь выполнить всё — делай задачи по порядку '
+            'и честно перечисли незаконченное.\n')
 
 
 def cmd_pack(a):
@@ -736,38 +845,28 @@ def cmd_pack(a):
     files = [name for name, data in content.items() if name != 'package-lock.json' and len(data) <= MAX_PACKET_FILE
              and 'D' not in status.get(name, '')]
     done_before = any(path != 'RESULT.md' for path in status) and (flow / 'RESULT.md').is_file()
+    web, raw = repo_urls()
+    packet_url = f'{web}/blob/{PACKETS_BRANCH}/issue-{a.number}'
     ranges = {('plan', key): value for key, value in plan_ranges.items()} | {('spec', key): value for key, value in spec_ranges.items()}
     context = dict(number=a.number, title=issue['title'], worktree=str(worktree), branch=branch, tasks=tasks,
                    spec=list(spec), ranges=ranges, may=scope_for(labels)[0], must_not=scope_for(labels)[1],
-                   commands=commands_for(labels, False, worktree), expected=expected_for(labels), body=issue['body'],
-                   previous=done_before, previous_path=str(flow / 'RESULT.md'))
-    local_brief = render_brief(context, web=False)
+                   expected=expected_for(labels), body=issue['body'], previous=done_before, previous_path=str(flow / 'RESULT.md'),
+                   packet_url=packet_url,
+                   file_links=file_links([n for n in files if n in status], [n for n in files if n not in status], packet_url, web, base))
+    context['commands'] = commands_for(labels, False, worktree)
+    local_brief = render_brief(context, 'local')
     context['commands'] = commands_for(labels, True)
-    web_brief = render_brief(context, web=True)
-    packet = flow / 'packet'
-    shutil.rmtree(packet, ignore_errors=True)
-    (packet / 'plan').mkdir(parents=True)
-    (packet / 'spec').mkdir()
-    (packet / 'BRIEF.md').write_text(web_brief + '\n')
-    sizes = [('BRIEF.md', len(web_brief))]
+    zip_brief = render_brief(context, 'zip')
+    link_brief = render_brief(context, 'link')
+    common = {f'{kind}/{key}.md': text + '\n' for kind, parts in (('plan', plan), ('spec', spec)) for key, text in parts.items()}
     if done_before:
-        previous = (flow / 'RESULT.md').read_text(errors='replace')
-        (packet / 'PREVIOUS_RESULT.md').write_text(previous)
-        sizes.append(('PREVIOUS_RESULT.md', len(previous)))
-    for kind, parts in (('plan', plan), ('spec', spec)):
-        for key, text in parts.items():
-            (packet / kind / f'{key}.md').write_text(text + '\n')
-            sizes.append((f'{kind}/{key}.md', len(text)))
-    manifest = {}
-    for name in files:
-        data = content[name]
-        target = packet / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-        manifest[name] = hashlib.sha256(data).hexdigest()
-        sizes.append((name, len(data.decode('utf-8', errors='replace'))))
-    findings = [f for path in sorted(packet.rglob('*')) if path.is_file()
-                for f in scan_text(path.relative_to(packet).as_posix(), path.read_text(errors='replace'))]
+        common['PREVIOUS_RESULT.md'] = (flow / 'RESULT.md').read_text(errors='replace')
+    packet, publish = flow / 'packet', flow / 'publish'
+    write_tree(packet, common | {'BRIEF.md': zip_brief + '\n'} | {name: content[name] for name in files})
+    manifest = {name: hashlib.sha256(content[name]).hexdigest() for name in files}
+    write_tree(publish, common | {'BRIEF.md': link_brief + '\n'}
+               | {name: content[name] for name in files if name in status})
+    findings = dedupe(scan_tree(packet) + scan_text('publish/BRIEF.md', link_brief))
     high = [f for f in findings if f.severity == 'HIGH']
     if high:
         raise Fail('в пакете найдены вероятные секреты — пакет не собран:\n'
@@ -777,41 +876,93 @@ def cmd_pack(a):
             archive.write(path, path.relative_to(packet).as_posix())
     (flow / 'packet.md').write_text(render_packet_text(packet))
     (flow / 'BRIEF.local.md').write_text(local_brief + '\n')
-    (flow / 'prompt.txt').write_text(
-        f'Ты — исполнитель задачи #{a.number} проекта assistantd. К этому сообщению приложен архив packet.zip: в нём '
-        'BRIEF.md (задание), выдержки из плана и спецификации и нужные файлы проекта. Прочитай BRIEF.md целиком и '
-        'выполни задачу строго по нему, ничего не добавляя сверх объёма. Результат верни так, как описано в разделе 7 '
-        f'брифа: архив result-issue-{a.number}.zip с новыми и изменёнными файлами в исходных путях и RESULT.md. '
-        'Если не успеваешь выполнить всё — делай задачи по порядку и честно перечисли незаконченное в RESULT.md.\n')
     (flow / 'manifest.json').write_text(json.dumps(manifest, indent=1) + '\n')
-    save_state(dict(issue=a.number, title=issue['title'], url=issue['url'], labels=issue['labels'], tasks=tasks,
-                    branch=branch, worktree=str(worktree), base_commit=base, executor=a.executor,
-                    created_at=old.get('created_at') or time.strftime('%Y-%m-%d %H:%M:%S'),
-                    created_ts=old.get('created_ts') or time.time(), files=len(files), pr=old.get('pr'), status='packed'))
-    total = sum(size for _, size in sizes)
+    state = dict(old, issue=a.number, title=issue['title'], url=issue['url'], labels=issue['labels'], tasks=tasks,
+                 branch=branch, worktree=str(worktree), base_commit=base, executor=a.executor,
+                 created_at=old.get('created_at') or time.strftime('%Y-%m-%d %H:%M:%S'),
+                 created_ts=old.get('created_ts') or time.time(), files=len(files), pr=old.get('pr'), status='packed')
+    save_state(state)
     info(f'Пакет для #{a.number}: {issue["title"]}')
     info(f'  ветка:     {branch} (от {base[:7]})')
     info(f'  worktree:  {worktree}')
     info(f'  план:      Tasks {", ".join(map(str, tasks)) or "—"}   спека: {", ".join("§" + k.removeprefix("section-").replace("-", "–§") for k in spec) or "—"}')
     for miss in missing_tasks:
-        info(f'  внимание: в плане нет Task {miss}')
+        info(f'внимание: в плане нет Task {miss}')
     for miss in missing_spec:
-        info(f'  внимание: в спеке не найден раздел {miss}')
-    medium = [f for f in findings if f.severity == 'MEDIUM']
-    for f in medium:
-        info(f'  на заметку: {f.rule}  {f.path}:{f.line}  {f.fragment}')
-    table([(name, str(size), str(est_tokens(' ' * size))) for name, size in sizes], ('часть', 'символов', '~токенов'))
-    over = total / 3 > TOKEN_BUDGET
-    info(f'  всего ~{est_tokens(" " * total)} токенов, бюджет {TOKEN_BUDGET}' + ('  — ПРЕВЫШЕНИЕ: сузьте --spec/--files или разбейте задачу' if over else ''))
+        info(f'внимание: в спеке не найден раздел {miss}')
+    for f in findings:
+        if f.severity == 'MEDIUM':
+            info(f'  на заметку: {f.rule}  {f.path}:{f.line}  {f.fragment}')
+    public = {path.relative_to(publish).as_posix(): path.read_text(errors='replace')
+             for path in sorted(publish.rglob('*')) if path.is_file()}
+    table([(name, str(len(text)), str(est_tokens(text))) for name, text in public.items()], ('опубликовано по ссылке', 'символов', '~токенов'))
+    total = sum(len(text) for text in public.values()) + sum(len(content[n].decode('utf-8', errors='replace')) for n in files if n not in status)
+    info(f'  пакет ≈{est_tokens(" " * total)} токенов вместе с файлами по ссылкам; архив целиком: {len(files)} файлов, '
+         f'≈{est_tokens(render_packet_text(packet))} токенов')
+    if a.publish:
+        cmd_publish(a)
+        return
     tool = Path(__file__).resolve().relative_to(REPO)
+    (flow / 'prompt.txt').write_text(
+        f'Ты — исполнитель задачи #{a.number} проекта assistantd. К этому сообщению приложен архив packet.zip: в нём '
+        'BRIEF.md (задание), выдержки из плана и спецификации и нужные файлы проекта. Прочитай BRIEF.md целиком и '
+        'выполни задачу строго по нему, ничего не добавляя сверх объёма. Результат верни так, как описано в разделе 7 '
+        f'брифа. Если не успеваешь выполнить всё — делай задачи по порядку и честно перечисли незаконченное.\n')
     info('Дальше:')
-    info(f'  веб-чат:  вложите {flow / "packet.zip"} и вставьте текст из {flow / "prompt.txt"};')
-    info(f'            скачанный архив оставьте в папке загрузок и выполните: python3 -I {tool} import {a.number}')
+    info(f'  веб-чат по ссылке:   python3 -I {tool} publish {a.number}   — опубликует пакет в ветке {PACKETS_BRANCH} и даст ссылку')
+    info(f'  веб-чат с файлом:    вложите {flow / "packet.zip"} и вставьте текст из {flow / "prompt.txt"}')
     info(f'  opencode: cd {str(worktree)!r} && opencode run --model opencode/deepseek-v4.1-flash-free --auto '
          f'--title {f"assistantd #{a.number}"!r} --format json "$(cat {str(flow / "BRIEF.local.md")!r})" '
          f'> {str(flow / "run-opencode.jsonl")!r} 2>&1')
     info(f'  сабагент: дайте задание по брифу {flow / "BRIEF.local.md"}; работать в {worktree}')
     info(f'  затем:    python3 -I {tool} verify {a.number}  →  python3 -I {tool} ship {a.number}')
+
+
+def scan_tree(root):
+    return [f for path in sorted(root.rglob('*')) if path.is_file()
+            for f in scan_text(path.relative_to(root).as_posix(), path.read_text(errors='replace'))]
+
+
+def cmd_publish(a):
+    state = load_state(a.number)
+    flow = flow_dir(a.number)
+    if not (flow / 'publish' / 'BRIEF.md').is_file():
+        raise Fail(f'нет пакета для #{a.number}: сначала `pack {a.number}`')
+    findings = scan_tree(flow / 'publish')
+    high = [f for f in findings if f.severity == 'HIGH']
+    # Выдержки плана и спеки уже публичны в репозитории; остальное написано исполнителем — смотреть перед публикацией.
+    review = [f for f in findings if f.severity == 'MEDIUM' and not f.path.startswith(('plan/', 'spec/'))]
+    if high or (review and not a.force):
+        hint = '' if high else ' (после ручной проверки повторите с --force)'
+        details = '\n'.join(f'  {f.severity} {f.rule}  {f.path}:{f.line}  {f.fragment}' for f in high + review)
+        raise Fail('публикация остановлена сканером' + hint + ':\n' + details)
+    for f in findings:
+        if f.severity == 'MEDIUM' and f not in review:
+            info(f'  на заметку: {f.rule}  {f.path}:{f.line}  {f.fragment}')
+    web, raw = repo_urls()
+    directory = f'issue-{a.number}'
+    rewrite_packets(directory, flow / 'publish', f'packets: {directory} — {state["title"]}')
+    url = f'{web}/blob/{PACKETS_BRANCH}/{directory}/BRIEF.md'
+    if not url_has_text(f'{raw}/{PACKETS_BRANCH}/{directory}/BRIEF.md', f'Задача #{a.number}'):
+        info('внимание: ссылка пока не отдаёт бриф (возможно, кэш GitHub) — проверьте её перед отправкой')
+    (flow / 'prompt.txt').write_text(link_prompt(a.number, url))
+    state.update(packet_url=url, status='published')
+    published = sorted(path.relative_to(flow / 'publish').as_posix() for path in (flow / 'publish').rglob('*') if path.is_file())
+    state['published'] = published
+    save_state(state)
+    tool = Path(__file__).resolve().relative_to(REPO)
+    info(f'Пакет #{a.number} опубликован в ветке {PACKETS_BRANCH}: {url}')
+    info(f'  файлов: {len(published)} — ' + ', '.join(published[:14]) + (', …' if len(published) > 14 else ''))
+    info(f'Промпт для чата — {flow / "prompt.txt"}')
+    info(f'Ответ исполнителя сохраните в файл (или скачайте архив) и выполните: python3 -I {tool} import {a.number} <файл>')
+
+
+def forget_packet(number):
+    """Убрать пакет задачи из ветки packets; неудача не мешает основному шагу."""
+    try:
+        rewrite_packets(f'issue-{number}', None, f'packets: remove issue-{number}')
+    except Fail as error:
+        info(f'  не удалось убрать пакет из ветки {PACKETS_BRANCH}: {error}')
 
 
 def downloads_dir():
@@ -821,14 +972,43 @@ def downloads_dir():
         return Path.home() / 'Downloads'
 
 
-def newest_zip(after_ts):
+def newest_result(after_ts):
     folder = downloads_dir()
-    zips = [p for p in folder.glob('*.zip') if p.stat().st_mtime >= after_ts - 5] if folder.is_dir() else []
-    if not zips:
-        raise Fail(f'в {folder} нет свежих zip после сборки пакета — укажите путь к архиву явно')
-    for path in sorted(zips, key=lambda p: p.stat().st_mtime, reverse=True)[:5]:
+    found = [path for path in folder.iterdir() if path.is_file() and path.suffix in ('.zip', '.md', '.txt')
+             and not path.name.startswith(('packet', 'prompt', 'BRIEF')) and path.stat().st_mtime >= after_ts - 5] \
+        if folder.is_dir() else []
+    if not found:
+        raise Fail(f'в {folder} нет свежих zip/md/txt после сборки пакета — укажите путь к результату явно')
+    for path in sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)[:5]:
         info(f'  кандидат: {path.name}  {time.strftime("%d.%m %H:%M:%S", time.localtime(path.stat().st_mtime))}')
-    return max(zips, key=lambda p: p.stat().st_mtime)
+    return max(found, key=lambda p: p.stat().st_mtime)
+
+
+FILE_BLOCK = re.compile(r'^===== +(?:ФАЙЛ|FILE) *: *(.+?) *===== *$', re.M)
+FILE_END = re.compile(r'^===== +(?:КОНЕЦ ФАЙЛА|END(?: OF FILE| FILE)?) *===== *$', re.M)
+
+
+def strip_fence(body):
+    lines = body.strip('\n').split('\n')
+    if len(lines) >= 2 and re.fullmatch(r'`{3,}[\w+-]*', lines[0].strip()) and re.fullmatch(r'`{3,}', lines[-1].strip()):
+        lines = lines[1:-1]
+    return '\n'.join(line.rstrip('\r') for line in lines).rstrip('\n') + '\n'
+
+
+def parse_file_blocks(text):
+    """Ответ исполнителя в формате «===== ФАЙЛ: путь =====» → {путь: содержимое}."""
+    files = {}
+    marks = list(FILE_BLOCK.finditer(text))
+    for k, mark in enumerate(marks):
+        body = text[mark.end():marks[k + 1].start() if k + 1 < len(marks) else len(text)]
+        end = FILE_END.search(body)
+        files[mark[1].strip().strip('`"\'')] = strip_fence(body[:end.start()] if end else body)
+    return files
+
+
+def safe_rel(name):
+    parts = [part for part in name.replace('\\', '/').split('/') if part not in ('', '.')]
+    return None if not parts or '..' in parts or name.startswith(('/', '\\')) or re.match(r'^[A-Za-z]:', name) else parts
 
 
 def cmd_import(a):
@@ -836,13 +1016,26 @@ def cmd_import(a):
     flow = flow_dir(a.number)
     base = state['base_commit']
     packet = json.loads((flow / 'manifest.json').read_text())
-    source = Path(a.path).expanduser() if a.path else newest_zip(state.get('created_ts', 0))
+    source = Path(a.path).expanduser() if a.path else newest_result(state.get('created_ts', 0))
+    incoming = flow / time.strftime('incoming-%Y%m%d-%H%M%S')
     if source.is_dir():
         incoming = source
-    else:
-        incoming = flow / time.strftime('incoming-%Y%m%d-%H%M%S')
+    elif zipfile.is_zipfile(source):
         info(f'распаковываю {source} → {incoming}')
         safe_extract(source, incoming)
+    else:
+        blocks = parse_file_blocks(source.read_text(errors='replace'))
+        if not blocks:
+            raise Fail(f'{source} — не архив и в нём нет блоков «===== ФАЙЛ: путь =====»')
+        incoming.mkdir(parents=True)
+        for rel, text in blocks.items():
+            parts = safe_rel(rel)
+            if parts is None:
+                info(f'  пропущен недопустимый путь: {rel}')
+                continue
+            (incoming.joinpath(*parts)).parent.mkdir(parents=True, exist_ok=True)
+            incoming.joinpath(*parts).write_text(text)
+        info(f'из {source.name} прочитано файлов: {len(blocks)}')
     names = set(tracked(base))
     cache = {}
 
@@ -924,7 +1117,7 @@ def cmd_verify(a):
     if len(changed) > MAX_CHANGED:
         raise Fail(f'изменено {len(changed)} файлов — похоже, попали служебные файлы; разберитесь вручную')
     accepted = {rule.strip() for rule in a.accept.split(',') if rule.strip()}
-    findings = [f for path, number, line in added_lines(worktree, base, statuses) for f in scan_line(path, number, line)]
+    findings = dedupe([f for path, number, line in added_lines(worktree, base, statuses) for f in scan_line(path, number, line)])
     if (flow / 'RESULT.md').is_file():
         findings += scan_text('RESULT.md', (flow / 'RESULT.md').read_text(errors='replace'))
     findings = [f for f in findings if f.rule not in accepted]
@@ -1057,6 +1250,8 @@ def cmd_merge(a):
     run(['git', 'branch', '--quiet', '-D', state['branch']], cwd=REPO, check=False)
     state['pr']['state'] = 'MERGED'
     state['status'] = 'merged'
+    if state.get('packet_url'):
+        forget_packet(a.number)
     save_state(state)
     info(f'PR #{pr["number"]} смержен, main обновлён, worktree убран')
 
@@ -1068,6 +1263,8 @@ def cmd_clean(a):
         run(['git', 'worktree', 'remove', '--force', worktree], cwd=REPO)
     run(['git', 'branch', '--quiet', '-D', state['branch']], cwd=REPO, check=False)
     state['status'] = 'cleaned'
+    if state.get('packet_url'):
+        forget_packet(a.number)
     save_state(state)
     info(f'worktree и ветка {state["branch"]} удалены')
 
@@ -1098,12 +1295,17 @@ def main(argv=None):
     pack.add_argument('--files', help='дополнительные файлы или каталоги через запятую')
     pack.add_argument('--executor', default='web', help='метка исполнителя для отчёта: web, opencode:<model>, subagent')
     pack.add_argument('--force', action='store_true', help='собирать, даже если задачи-предпосылки не закрыты')
+    pack.add_argument('--publish', action='store_true', help='сразу опубликовать пакет в ветке packets и дать ссылку')
     pack.set_defaults(func=cmd_pack)
     import_ = commands.add_parser('import', help='принять результат исполнителя')
     import_.add_argument('number', type=int)
     import_.add_argument('path', nargs='?', help='архив или каталог результата; по умолчанию самый свежий zip из папки загрузок')
     import_.add_argument('--allow-outside', action='store_true', help='применять и изменения файлов, которых не было в пакете')
     import_.set_defaults(func=cmd_import)
+    publish = commands.add_parser('publish', help='опубликовать пакет в ветке packets и дать ссылку')
+    publish.add_argument('number', type=int)
+    publish.add_argument('--force', action='store_true', help='опубликовать, несмотря на замечания сканера, проверенные вручную')
+    publish.set_defaults(func=cmd_publish)
     verify = commands.add_parser('verify', help='проверить изменения в ветке')
     verify.add_argument('number', type=int)
     verify.add_argument('--build', action='store_true', help='дополнительно прогнать npm run build')

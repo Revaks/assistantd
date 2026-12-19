@@ -173,6 +173,7 @@ class Scan(unittest.TestCase):
         for line in ['allowed_user_ids: [100000001]', 'bind = "127.0.0.1"', 'cidr = "100.64.0.0/10"',
                      'ip = "192.168.1.10"', 'path = "/home/user/.config/assistantd"', 'mail = "admin@example.com"',
                      'token = "example-token-for-tests"', 'digest = "' + '0123456789abcdef' * 4 + '"',
+                     '[plan](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/plan.md)',
                      'config_hash = "a" * 64']:
             with self.subTest(line=line):
                 self.assertEqual(self.rules(line), set())
@@ -275,6 +276,82 @@ class GitPlumbing(Sandbox):
         self.assertNotEqual(agentflow.tree_hash(repo, base), after)
         self.assertEqual(sorted(agentflow.added_lines(repo, base, agentflow.status_map(repo))),
                          [('a.txt', 1, 'changed'), ('b.txt', 1, 'new')])
+
+
+class TextResult(unittest.TestCase):
+    def test_parse_file_blocks(self):
+        files = agentflow.parse_file_blocks("""Вот результат.
+===== ФАЙЛ: src/assistantd/paths.py =====
+```python
+import pathlib
+
+
+def config_home():
+    return pathlib.Path.home()
+```
+===== КОНЕЦ ФАЙЛА =====
+===== FILE: RESULT.md =====
+# RESULT
+- сделано
+""")
+        self.assertEqual(sorted(files), ['RESULT.md', 'src/assistantd/paths.py'])
+        self.assertEqual(files['src/assistantd/paths.py'],
+                         'import pathlib\n\n\ndef config_home():\n    return pathlib.Path.home()\n')
+        self.assertEqual(files['RESULT.md'], '# RESULT\n- сделано\n')
+        self.assertEqual(agentflow.parse_file_blocks('обычный ответ без файлов'), {})
+
+    def test_safe_rel(self):
+        self.assertEqual(agentflow.safe_rel('src/a.py'), ['src', 'a.py'])
+        for bad in ('../a.py', '/etc/passwd', 'a/../../b', '', 'C:\\x'):
+            with self.subTest(bad=bad):
+                self.assertIsNone(agentflow.safe_rel(bad))
+
+
+class Repo(unittest.TestCase):
+    def test_repo_parts(self):
+        expected = ('https://github.com/Revaks/assistantd', 'https://raw.githubusercontent.com/Revaks/assistantd')
+        for remote in ('git@github.com:Revaks/assistantd.git', 'https://github.com/Revaks/assistantd',
+                       'https://github.com/Revaks/assistantd.git/'):
+            with self.subTest(remote=remote):
+                self.assertEqual(agentflow.repo_parts(remote), expected)
+        with self.assertRaises(Fail):
+            agentflow.repo_parts('/srv/git/assistantd.git')
+
+    def test_file_links(self):
+        few = agentflow.file_links(['src/b.py'], ['README.md'], 'https://p/issue-4', 'https://r', 'abc')
+        self.assertEqual(few, [('src/b.py', 'https://p/issue-4/src/b.py'), ('README.md', 'https://r/blob/abc/README.md')])
+        many = agentflow.file_links([], [f'src/core/f{k}.ts' for k in range(16)], 'https://p/issue-4', 'https://r', 'abc')
+        self.assertEqual(many, [('src/core/ (16 файлов)', 'https://r/tree/abc/src/core')])
+
+
+class Publish(Sandbox):
+    def test_rewrite_packets(self):
+        repo, origin = self.base / 'repo', self.base / 'origin.git'
+        repo.mkdir()
+        git(repo, 'init', '-q')
+        git(repo, 'config', 'user.name', 't')
+        git(repo, 'config', 'user.email', 't@example.com')
+        origin.mkdir()
+        git(origin, 'init', '-q', '--bare')
+        git(repo, 'remote', 'add', 'origin', str(origin))
+        write(repo, {'README.md': b'x\n'})
+        git(repo, 'add', '-A')
+        git(repo, 'commit', '-q', '-m', 'init')
+        head = git(repo, 'rev-parse', 'HEAD')
+        original, agentflow.REPO = agentflow.REPO, repo
+        self.addCleanup(setattr, agentflow, 'REPO', original)
+        first, second = self.base / 'first', self.base / 'second'
+        write(first, {'BRIEF.md': b'# one\n', 'plan/task-1.md': b'a\n'})
+        write(second, {'BRIEF.md': b'# two\n'})
+        agentflow.rewrite_packets('issue-4', first, 'first')
+        agentflow.rewrite_packets('issue-4', second, 'second')
+        agentflow.rewrite_packets('issue-5', first, 'other')
+        agentflow.rewrite_packets('issue-4', None, 'remove')
+        listing = subprocess.run(['git', '--git-dir', str(origin), 'ls-tree', '-r', '--name-only', agentflow.PACKETS_BRANCH],
+                                 check=True, capture_output=True, text=True).stdout.split()
+        self.assertEqual(listing, ['issue-5/BRIEF.md', 'issue-5/plan/task-1.md'])
+        self.assertEqual(git(repo, 'rev-parse', 'HEAD'), head)
+        self.assertEqual(git(repo, 'status', '--porcelain'), '')
 
 
 if __name__ == '__main__':
