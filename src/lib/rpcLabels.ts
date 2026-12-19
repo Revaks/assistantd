@@ -1,0 +1,10 @@
+export const RPC_LABELS: Record<number, string> = {
+  [-32700]: "PARSE_ERROR",
+  [-32600]: "INVALID_REQUEST",
+  [-32601]: "METHOD_NOT_FOUND",
+  [-32602]: "INVALID_PARAMS",
+  [-32603]: "INTERNAL_ERROR",
+  [-32001]: "NOT_FOUND",
+  [-32002]: "POLICY_DENIED",
+  [-32003]: "UNAVAILABLE",
+};
