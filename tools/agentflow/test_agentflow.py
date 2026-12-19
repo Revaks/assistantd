@@ -154,6 +154,10 @@ class Sections(unittest.TestCase):
 
 
 class Scan(unittest.TestCase):
+    def test_dedupe_keeps_one_of_each(self):
+        found = agentflow.scan_text('a.py', "path = '/home/someone/x'\n")
+        self.assertEqual(len(agentflow.dedupe(found * 3)), len(found))
+
     def rules(self, line):
         return {found.rule for found in agentflow.scan_line('x.py', 1, line)}
 

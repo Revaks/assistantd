@@ -334,7 +334,7 @@ def spec_parts(text, refs):
 
 # --- сканер секретов и персональных данных --------------------------------------
 
-@dataclass
+@dataclass(frozen=True)
 class Finding:
     rule: str
     severity: str
