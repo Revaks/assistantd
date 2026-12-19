@@ -13,3 +13,7 @@ __pycache__/
 node_modules/
 *.tsbuildinfo
 next-env.d.ts
+
+# Конвейер agentflow: пакеты исполнителей и изолированные worktree задач.
+.agentflow/
+.worktrees/
