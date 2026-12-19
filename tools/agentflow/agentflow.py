@@ -395,7 +395,7 @@ def safe_extract(source, dest):
     dest.mkdir(parents=True, exist_ok=False)
     if not zipfile.is_zipfile(source):
         raise Fail(f'не ZIP-архив: {source}')
-    written, total = [], 0
+    written, total, seen = [], 0, set()
     with zipfile.ZipFile(source) as archive:
         infos = archive.infolist()
         if len(infos) > LIMITS['files']:
@@ -414,22 +414,28 @@ def safe_extract(source, dest):
             if not parts:
                 continue
             target = dest.joinpath(*parts)
+            if target in seen:
+                raise Fail(f'дублирующаяся запись в архиве: {name}')
+            seen.add(target)
             total += entry.file_size
             if total > LIMITS['total']:
                 raise Fail('архив распаковывается больше 200 МБ')
-            if name.endswith('/') or stat.S_ISDIR(mode):
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            size = 0
-            with archive.open(entry) as src, open(target, 'xb') as dst:
-                while chunk := src.read(1 << 16):
-                    size += len(chunk)
-                    if size > entry.file_size:
-                        raise Fail(f'реальный размер больше заявленного: {name}')
-                    dst.write(chunk)
-            if size != entry.file_size:
-                raise Fail(f'не совпадает размер файла: {name}')
+            try:
+                if name.endswith('/') or stat.S_ISDIR(mode):
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                size = 0
+                with archive.open(entry) as src, open(target, 'xb') as dst:
+                    while chunk := src.read(1 << 16):
+                        size += len(chunk)
+                        if size > entry.file_size:
+                            raise Fail(f'реальный размер больше заявленного: {name}')
+                        dst.write(chunk)
+                if size != entry.file_size:
+                    raise Fail(f'не совпадает размер файла: {name}')
+            except OSError as error:
+                raise Fail(f'не удалось распаковать запись {name}: {error}') from None
             written.append(target.relative_to(dest).as_posix())
     return written
 
@@ -646,6 +652,10 @@ def render_brief(c, web):
 
     n = c['number']
     read = [f'План: цель, архитектура, стек, Global Constraints и Review Focus — {doc("plan", "header")}.']
+    if c.get('previous'):
+        report = '`PREVIOUS_RESULT.md`' if web else f'`{c["previous_path"]}`'
+        read.insert(1, f'Отчёт предыдущего исполнителя — часть задачи уже сделана, не переделывайте её, а продолжайте '
+                       f'с незаконченного: {report}.')
     read += [f'План, Task {t} — {doc("plan", f"task-{t}")}.' for t in c['tasks']]
     if ('plan', 'dod') in c['ranges']:
         read.append(f'План, Stage 1 Definition of Done — {doc("plan", "dod")}.')
@@ -720,12 +730,17 @@ def cmd_pack(a):
     plan, plan_ranges, missing_tasks = plan_parts(show(base, PLAN).decode(), tasks)
     spec, spec_ranges, missing_spec = spec_parts(show(base, SPEC).decode(), refs)
     extra = [p for p in (a.files or '').split(',') if p]
-    files = [name for name in packet_files(labels, issue['body'], extra, tracked(base))
-             if name != 'package-lock.json' and len(show(base, name)) <= MAX_PACKET_FILE]
+    status = status_map(worktree)
+    content = {name: ((worktree / name).read_bytes() if (worktree / name).is_file() else show(base, name))
+               for name in packet_files(labels, issue['body'], extra, sorted(set(tracked(base)) | set(status)))}
+    files = [name for name, data in content.items() if name != 'package-lock.json' and len(data) <= MAX_PACKET_FILE
+             and 'D' not in status.get(name, '')]
+    done_before = any(path != 'RESULT.md' for path in status) and (flow / 'RESULT.md').is_file()
     ranges = {('plan', key): value for key, value in plan_ranges.items()} | {('spec', key): value for key, value in spec_ranges.items()}
     context = dict(number=a.number, title=issue['title'], worktree=str(worktree), branch=branch, tasks=tasks,
                    spec=list(spec), ranges=ranges, may=scope_for(labels)[0], must_not=scope_for(labels)[1],
-                   commands=commands_for(labels, False, worktree), expected=expected_for(labels), body=issue['body'])
+                   commands=commands_for(labels, False, worktree), expected=expected_for(labels), body=issue['body'],
+                   previous=done_before, previous_path=str(flow / 'RESULT.md'))
     local_brief = render_brief(context, web=False)
     context['commands'] = commands_for(labels, True)
     web_brief = render_brief(context, web=True)
@@ -735,13 +750,17 @@ def cmd_pack(a):
     (packet / 'spec').mkdir()
     (packet / 'BRIEF.md').write_text(web_brief + '\n')
     sizes = [('BRIEF.md', len(web_brief))]
+    if done_before:
+        previous = (flow / 'RESULT.md').read_text(errors='replace')
+        (packet / 'PREVIOUS_RESULT.md').write_text(previous)
+        sizes.append(('PREVIOUS_RESULT.md', len(previous)))
     for kind, parts in (('plan', plan), ('spec', spec)):
         for key, text in parts.items():
             (packet / kind / f'{key}.md').write_text(text + '\n')
             sizes.append((f'{kind}/{key}.md', len(text)))
     manifest = {}
     for name in files:
-        data = show(base, name)
+        data = content[name]
         target = packet / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)

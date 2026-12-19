@@ -215,7 +215,9 @@ class Extract(Sandbox):
                              ('absolute', lambda z: make_zip(z, [(str(evil), b'pwned')])),
                              ('backslash', lambda z: make_zip(z, [('..\\outside.txt', b'pwned')])),
                              ('symlink', lambda z: make_zip(z, [('ok.txt', b'ok')], links=[('link.txt', '/etc/passwd')])),
-                             ('bomb', lambda z: make_zip(z, [('zeros.bin', bytes(4 << 20))]))]:
+                             ('bomb', lambda z: make_zip(z, [('zeros.bin', bytes(4 << 20))])),
+                             ('duplicate', lambda z: make_zip(z, [('a.txt', b'1'), ('a.txt', b'2')])),
+                             ('file-dir clash', lambda z: make_zip(z, [('a', b'1'), ('a/b', b'2')]))]:
             with self.subTest(label=label):
                 source = self.base / f'{label}.zip'
                 build(source)
