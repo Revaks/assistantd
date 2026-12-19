@@ -11,13 +11,14 @@
 ## 2. Прочитать сначала
 
 1. План: цель, архитектура, стек, Global Constraints и Review Focus — [plan/header.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/plan/header.md).
-2. Отчёт предыдущего исполнителя — часть задачи уже сделана, не переделывайте её, а продолжайте с незаконченного: [PREVIOUS_RESULT.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/PREVIOUS_RESULT.md).
-3. План, Task 3 — [plan/task-3.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/plan/task-3.md).
-4. План, Task 4 — [plan/task-4.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/plan/task-4.md).
-5. План, Stage 1 Definition of Done — [plan/dod.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/plan/dod.md).
-6. Спека, §5.2 — [spec/section-5.2.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/spec/section-5.2.md).
-7. Спека, §6.2 — [spec/section-6.2.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/spec/section-6.2.md).
-8. Файлы проекта (13): [src/assistantd/timeutil.py](https://github.com/Revaks/assistantd/blob/packets/issue-4/src/assistantd/timeutil.py), [tests/test_timeutil.py](https://github.com/Revaks/assistantd/blob/packets/issue-4/tests/test_timeutil.py), [NEXT_STEPS.md](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/NEXT_STEPS.md), [README.md](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/README.md), [assistantd.service](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/assistantd.service), [docs/STAGE1-WEB-STATUS.md](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/docs/STAGE1-WEB-STATUS.md), [pyproject.toml](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/pyproject.toml), [src/assistantd/__init__.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/src/assistantd/__init__.py), [src/assistantd/cli.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/src/assistantd/cli.py), [src/assistantd/daemon.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/src/assistantd/daemon.py), [src/assistantd/store.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/src/assistantd/store.py), [tests/test_audit.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/tests/test_audit.py), [tests/test_core.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/tests/test_core.py).
+2. План, Task 1 — [plan/task-1.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/plan/task-1.md).
+3. План, Task 2 — [plan/task-2.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/plan/task-2.md).
+4. План, Task 3 — [plan/task-3.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/plan/task-3.md).
+5. План, Task 4 — [plan/task-4.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/plan/task-4.md).
+6. План, Stage 1 Definition of Done — [plan/dod.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/plan/dod.md).
+7. Спека, §5.2 — [spec/section-5.2.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/spec/section-5.2.md).
+8. Спека, §6.2 — [spec/section-6.2.md](https://github.com/Revaks/assistantd/blob/packets/issue-4/spec/section-6.2.md).
+9. Файлы проекта (12): [NEXT_STEPS.md](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/NEXT_STEPS.md), [README.md](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/README.md), [assistantd.service](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/assistantd.service), [docs/STAGE1-WEB-STATUS.md](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/docs/STAGE1-WEB-STATUS.md), [pyproject.toml](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/pyproject.toml), [src/assistantd/__init__.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/src/assistantd/__init__.py), [src/assistantd/cli.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/src/assistantd/cli.py), [src/assistantd/daemon.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/src/assistantd/daemon.py), [src/assistantd/store.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/src/assistantd/store.py), [src/assistantd/timeutil.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/src/assistantd/timeutil.py), [tests/test_audit.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/tests/test_audit.py), [tests/test_core.py](https://github.com/Revaks/assistantd/blob/a54c4de6fdaabd979e4ec48482fdff7a058746f5/tests/test_core.py).
 
 ## 3. Объём
 
@@ -30,7 +31,7 @@
 - `.github/**`, `.agents/**`, `.gitignore`, `tools/**`
 - документы (`*.md`), если задача прямо их не требует
 
-Задачи плана в этом куске: Task 3, Task 4.
+Задачи плана в этом куске: Task 1, Task 2, Task 3, Task 4.
 
 ## 4. Жёсткие ограничения
 
