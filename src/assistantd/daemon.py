@@ -7,7 +7,7 @@ import socket
 import struct
 from datetime import UTC, datetime
 from pathlib import Path
-from .store import Store
+from .legacy_store import Store
 
 
 def endpoint():
