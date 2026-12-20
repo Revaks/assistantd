@@ -17,6 +17,10 @@ from .models import PolicyConfig
 POLICY_FILE = "policy.yaml"
 TELEGRAM_TOKEN_FILE = "secrets/telegram_token"
 MIN_API_TOKEN_BYTES = 32
+# Raised by the OS and by Python's own converters when configuration input is unusable
+# (a NUL byte in a path, an undecodable file, a number that overflows, nesting too deep).
+# Anything else is a programming error and is deliberately left to propagate.
+_INPUT_ERRORS = (OSError, ValueError, OverflowError, RecursionError)
 
 
 class ConfigError(Exception):
@@ -55,10 +59,23 @@ class ConfigLoader:
 
     def reload(self) -> ConfigSnapshot:
         """Validate everything first; the snapshot is replaced in one assignment or kept as it was."""
+        try:
+            snapshot = self._build()
+        except ConfigError:
+            raise
+        except _INPUT_ERRORS as exc:
+            # Bad input must always end in ConfigError, never in a traceback out of the daemon.
+            # Only the exception type is reported: its message may quote the offending value.
+            raise ConfigError(
+                [f"{POLICY_FILE}: could not be validated ({type(exc).__name__})"]) from None
+        self._snapshot = snapshot
+        return snapshot
+
+    def _build(self) -> ConfigSnapshot:
         document = _read_document(self._config_dir)
         policy = _parse_policy(document)
         api_token, telegram_token = _validate_policy(policy, self._config_dir)
-        self._snapshot = ConfigSnapshot(
+        return ConfigSnapshot(
             config_dir=self._config_dir,
             policy=policy,
             config_hash=hashlib.sha256(policy.model_dump_json().encode()).hexdigest(),
@@ -66,7 +83,6 @@ class ConfigLoader:
             api_token=api_token,
             telegram_token=telegram_token,
         )
-        return self._snapshot
 
 
 class _StrictLoader(yaml.SafeLoader):

@@ -34,7 +34,10 @@ def parse_duration(value: str) -> timedelta:
     match = _DURATION.fullmatch(_text(value))
     if not match:
         raise ValueError("expected duration like 15m")
-    return timedelta(seconds=int(match[1]) * _UNIT_SECONDS[match[2]])
+    try:
+        return timedelta(seconds=int(match[1]) * _UNIT_SECONDS[match[2]])
+    except OverflowError:
+        raise ValueError("duration is too large") from None
 
 
 def parse_reminder_due(

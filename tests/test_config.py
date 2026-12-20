@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from assistantd.config import loader as loader_module
 from assistantd.config.loader import ConfigError, ConfigLoader, ConfigSnapshot
 
 T0 = datetime(2026, 12, 19, 9, 0, tzinfo=timezone.utc)
@@ -473,3 +474,56 @@ def test_errors_are_reported_together_not_one_at_a_time(tmp_path):
     assert any(e.startswith("network.http.allowed_cidrs") for e in errors)
     assert any(e.startswith("network.http.token_file") for e in errors)
     assert any(e.startswith("systemctl.1") for e in errors)
+
+
+# --- any bad input is a ConfigError, never a crash --------------------------
+
+
+@pytest.mark.parametrize("duration", ["999999999999999999999d", "1000000000000000000000000000000s"])
+def test_huge_duration_is_a_config_error(tmp_path, duration):
+    write(tmp_path / "policy.yaml", f"llm:\n  timeout: {duration}\n")
+    err = failure(tmp_path)
+    assert "llm.timeout" in " ".join(err.errors)
+
+
+@pytest.mark.parametrize("section", [
+    'scripts:\n  ok:\n    path: "scripts/ok\\0.sh"\n',
+    'network:\n  http:\n    token_file: "secrets/\\0"\n',
+])
+def test_nul_byte_in_a_configured_path_is_a_config_error_without_echoing_it(tmp_path, section):
+    write(tmp_path / "policy.yaml", section)
+    err = failure(tmp_path)
+    assert "policy.yaml" in str(err)
+    assert "\0" not in str(err)
+
+
+def test_only_input_errors_are_wrapped_programming_errors_still_surface(tmp_path, monkeypatch):
+    def broken(policy, config_dir):
+        raise TypeError("a bug, not bad input")
+    monkeypatch.setattr(loader_module, "_validate_policy", broken)
+    with pytest.raises(TypeError):
+        ConfigLoader(tmp_path).load_initial()
+    assert ConfigLoader(tmp_path)._snapshot is None
+
+
+def test_wrapped_input_error_keeps_the_previous_snapshot(tmp_path):
+    loader = ConfigLoader(tmp_path)
+    first = loader.load_initial()
+    write(tmp_path / "policy.yaml", 'network:\n  http:\n    token_file: "secrets/\\0"\n')
+    with pytest.raises(ConfigError):
+        loader.reload()
+    assert loader.snapshot is first
+
+
+def test_wrapped_input_error_never_quotes_the_exception_message(tmp_path, monkeypatch):
+    def leaking(policy, config_dir):
+        raise ValueError(f"cannot convert {SECRET}")
+    monkeypatch.setattr(loader_module, "_validate_policy", leaking)
+    err = failure(tmp_path)
+    assert "ValueError" in str(err)
+    assert SECRET not in str(err)
+
+
+def test_utf8_bom_at_the_start_of_policy_file_is_accepted(tmp_path):
+    (tmp_path / "policy.yaml").write_bytes(b"\xef\xbb\xbfdesktop:\n  enabled: false\n")
+    assert ConfigLoader(tmp_path).load_initial().policy.desktop.enabled is False

@@ -23,10 +23,19 @@ def test_parse_duration_units():
     assert parse_duration("1d") == timedelta(days=1)
 
 
-@pytest.mark.parametrize("bad", ["30", "1.5h", "-5m", "5x", "", " 30s", "30s ", "30S", None, 30])
+@pytest.mark.parametrize("bad", ["30", "1.5h", "-5m", "5x", "", " 30s", "30s ", "30S", None, 30,
+                                 "999999999999999999999d", "1000000000000000000000000000000s"])
 def test_parse_duration_rejects_bad_format(bad):
     with pytest.raises(ValueError):
         parse_duration(bad)
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("106751991d", timedelta(days=106751991)),
+    ("2562047h", timedelta(hours=2562047)),
+])
+def test_parse_duration_still_accepts_long_but_representable_durations(value, expected):
+    assert parse_duration(value) == expected
 
 
 def test_parse_reminder_due_relative():
