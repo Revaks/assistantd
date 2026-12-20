@@ -1,0 +1,124 @@
+"""policy.yaml models (spec §5.2): unknown fields are rejected, values are immutable."""
+
+import ipaddress
+from typing import Annotated, Literal
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints
+
+from ..timeutil import parse_duration
+
+ID_PATTERN = r"^[a-z][a-z0-9_-]{1,63}$"
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+def _duration(value: str) -> str:
+    parse_duration(value)
+    return value
+
+
+def _cidr(value: str) -> str:
+    try:
+        return str(ipaddress.ip_network(value, strict=False))
+    except ValueError:
+        raise ValueError("expected a CIDR network such as 10.0.0.0/8") from None
+
+
+Duration = Annotated[str, AfterValidator(_duration)]
+Cidr = Annotated[str, AfterValidator(_cidr)]
+Port = Annotated[int, Field(ge=1, le=65535)]
+ScriptId = Annotated[str, StringConstraints(pattern=ID_PATTERN)]
+
+
+class TelegramConfig(_Model):
+    allowed_user_ids: Annotated[list[int], Field(min_length=1)]
+
+
+class DesktopConfig(_Model):
+    enabled: bool = True
+
+
+class HttpConfig(_Model):
+    enabled: bool = False
+    bind: str = "127.0.0.1"
+    port: Port = 8787
+    allowed_cidrs: list[Cidr] = Field(
+        default_factory=lambda: ["127.0.0.1/32", "100.64.0.0/10", "192.168.0.0/16"])
+    token_file: str = "secrets/api_token"
+
+
+class TailscaleConfig(_Model):
+    bin: str = "tailscale"
+
+
+class NetworkConfig(_Model):
+    http: HttpConfig = HttpConfig()
+    tailscale: TailscaleConfig = TailscaleConfig()
+
+
+class ScriptSandboxConfig(_Model):
+    read_write_paths: list[str] = Field(default_factory=list)
+    memory_max: str | None = None
+    cpu_quota: str | None = None
+
+
+class ScriptConfig(_Model):
+    path: str
+    timeout: Duration = "120s"
+    sandbox: ScriptSandboxConfig = ScriptSandboxConfig()
+
+
+class SystemctlRuleConfig(_Model):
+    unit: str
+    actions: Annotated[list[Literal["start", "stop", "restart"]], Field(min_length=1)]
+    scope: Literal["system", "user"] = "system"
+    sudo: bool = False
+
+
+class DefaultsConfig(_Model):
+    run_script_timeout: Duration = "120s"
+    systemctl_timeout: Duration = "30s"
+    chain_timeout: Duration = "10m"
+    step_max_output_bytes: int = 65536
+    monitor_max_consecutive_errors: int = 3
+    monitor_repeat_every: Duration = "6h"
+    monitor_interval: Duration = "60s"
+    monitor_timeout: Duration = "5s"
+    rule_max_runs: int = 5
+    rule_per: Duration = "1h"
+    rule_max_consecutive_failures: int = 3
+    confirmation_timeout: Duration = "10m"
+    job_misfire_grace: Duration = "2m"
+    job_max_catch_up: int = 10
+    dry_run: bool = False
+    llm_confirm_mutating: bool = True
+
+
+class RetentionConfig(_Model):
+    events_days: int = 30
+    runs_days: int = 90
+    audit_days: int = 180
+    outbox_sent_days: int = 7
+    processed_messages_days: int = 7
+
+
+class LlmConfig(_Model):
+    enabled: bool = False
+    base_url: str = "http://127.0.0.1:11434"
+    model: str = "qwen2.5:7b-instruct"
+    timeout: Duration = "30s"
+    max_tool_calls_per_request: int = 8
+    confirm_mutating: bool = True
+
+
+class PolicyConfig(_Model):
+    telegram: TelegramConfig | None = None
+    desktop: DesktopConfig = DesktopConfig()
+    network: NetworkConfig = NetworkConfig()
+    scripts: dict[ScriptId, ScriptConfig] = Field(default_factory=dict)
+    systemctl: list[SystemctlRuleConfig] = Field(default_factory=list)
+    defaults: DefaultsConfig = DefaultsConfig()
+    retention: RetentionConfig = RetentionConfig()
+    llm: LlmConfig = LlmConfig()
