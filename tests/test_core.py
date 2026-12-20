@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from assistantd.store import Store
+from assistantd.legacy_store import Store
 from assistantd.timeutil import stamp, duration
 
 

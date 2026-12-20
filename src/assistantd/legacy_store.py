@@ -1,3 +1,8 @@
+"""Reminder store of the pre-plan slice, with its own three-table schema.
+
+daemon.py still runs on it; the plan's `store/` package is a separate, newer layout.
+Both go away once daemon.py is rewritten (plan Task 14).
+"""
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from .timeutil import duration, stamp
