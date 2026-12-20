@@ -33,3 +33,5 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 # aiogram registers a pytest plugin; importing it costs about 10 s on every run and no test uses it.
 addopts = "-p no:aiogram"
+# A test that starves the event loop never fails on its own: after this many seconds its traceback is dumped.
+faulthandler_timeout = 30
