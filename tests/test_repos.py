@@ -349,6 +349,24 @@ def test_prune_sent_removes_only_sent_rows_older_than_the_cutoff(tmp_path):
     assert repo.prune_sent(before=cutoff) == 0
 
 
+def test_discard_pending_removes_only_what_still_waits_for_that_subject(tmp_path):
+    repo = OutboxRepo(make_db(tmp_path))
+    keys = ["reminder:12:0:telegram", "reminder:12:1:desktop", "reminder:120:0:telegram", "rule:r1:telegram", None]
+    ids = {key: repo.enqueue(channel="telegram", payload={"n": str(key)}, dedup_key=key, now=NOW) for key in keys}
+    repo.mark_sent(ids["reminder:12:1:desktop"], now=NOW)
+    assert repo.discard_pending("reminder:12") == 1
+    assert repo.get(ids["reminder:12:0:telegram"]) is None
+    assert [repo.get(ids[key]) is not None for key in keys[1:]] == [True] * 4
+    assert repo.discard_pending("reminder:12") == 0
+
+
+def test_discard_pending_leaves_dead_letters_alone(tmp_path):
+    repo = OutboxRepo(make_db(tmp_path))
+    dead = repo.enqueue(channel="telegram", payload={}, dedup_key="reminder:3:0:telegram", now=NOW)
+    repo.mark_dead(dead, attempts=1, error="x")
+    assert repo.discard_pending("reminder:3") == 0 and repo.get(dead).status == "dead"
+
+
 # --- ProcessedRepo ---------------------------------------------------------
 
 

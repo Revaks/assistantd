@@ -48,6 +48,15 @@ def _keyboard(reminder_id: int) -> list[list[dict]]:
     ]
 
 
+def _subject(reminder_id: int) -> str:
+    return f"reminder:{reminder_id}"
+
+
+def _message_key(reminder: Reminder, channel: str) -> str:
+    """One key per notification: `snooze_count` has grown by one every time a reminder fires again."""
+    return f"{_subject(reminder.id)}:{reminder.snooze_count}:{channel}"
+
+
 class ReminderService(DueHandler):
     def __init__(
         self,
@@ -121,6 +130,9 @@ class ReminderService(DueHandler):
         with self._db.transaction():
             if not update():
                 self._refuse(reminder_id)
+            # Whatever is still waiting from an earlier notification is stale by now: a snoozed
+            # reminder must not pop up later, a finished one must not arrive with live buttons.
+            self._outbox.discard_pending(_subject(reminder_id))
             self._audit_write(actor_id=actor_id, action=f"reminders.{action}", target=str(reminder_id), args=args)
             reminder = self._require(reminder_id)
         self._on_change()
@@ -137,11 +149,11 @@ class ReminderService(DueHandler):
             if not self._repo.mark_notified(reminder.id, now=now, misfire=misfire):
                 return                                   # finished meanwhile: nothing is left to deliver
             if self._telegram_enabled():
-                self._outbox.enqueue(channel="telegram",
+                self._outbox.enqueue(channel="telegram", dedup_key=_message_key(reminder, "telegram"),
                                      payload={"text": display, "inline_keyboard": _keyboard(reminder.id)}, now=now)
                 enqueued = True
             if self._desktop_enabled():
-                self._outbox.enqueue(channel="desktop",
+                self._outbox.enqueue(channel="desktop", dedup_key=_message_key(reminder, "desktop"),
                                      payload={"text": display, "severity": "warning" if misfire else "info"}, now=now)
                 enqueued = True
         if enqueued:

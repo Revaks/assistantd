@@ -357,6 +357,37 @@ async def test_fire_due_rejects_a_clock_without_a_timezone(tmp_path):
     assert repo.list()[0].status == "pending"
 
 
+# --- messages left over from an earlier notification ------------------------
+
+
+async def test_snoozing_drops_what_is_still_waiting_from_the_earlier_notification(tmp_path):
+    r = rig(tmp_path)
+    mine = r.svc.create(text="mine", due_at=T0, created_by="user")
+    other = r.svc.create(text="other", due_at=T0, created_by="user")
+    await r.svc.fire_due(T0)
+    def message(key): return next(m for m in r.outbox.due(T0) if m.dedup_key == key)
+    delivered = message(f"reminder:{mine.id}:0:desktop").id
+    r.outbox.mark_sent(delivered, now=T0)                          # already shown on the desktop
+    r.outbox.mark_dead(message(f"reminder:{other.id}:0:desktop").id, attempts=1, error="x")
+    # the telegram message of each reminder is still waiting for a retry
+    r.svc.snooze(mine.id, 10)
+    assert [m.dedup_key for m in r.outbox.due(T0)] == [f"reminder:{other.id}:0:telegram"]
+    assert r.outbox.get(delivered).status == "sent" and r.outbox.count_dead() == 1
+    await r.svc.fire_due(T0 + 10 * MINUTE)                         # the new notification is a new message
+    assert sorted(m.dedup_key for m in r.outbox.due(T0 + 10 * MINUTE)) == [
+        f"reminder:{mine.id}:1:desktop", f"reminder:{mine.id}:1:telegram", f"reminder:{other.id}:0:telegram"]
+
+
+@pytest.mark.parametrize("finish", ["done", "cancel"])
+async def test_finishing_a_reminder_drops_what_is_still_waiting_for_it(tmp_path, finish):
+    r = rig(tmp_path)
+    a = r.svc.create(text="a", due_at=T0, created_by="user")
+    b = r.svc.create(text="b", due_at=T0, created_by="user")
+    await r.svc.fire_due(T0)
+    getattr(r.svc, finish)(a.id)
+    assert {m.dedup_key for m in r.outbox.due(T0)} == {f"reminder:{b.id}:0:desktop", f"reminder:{b.id}:0:telegram"}
+
+
 # --- read helpers ----------------------------------------------------------
 
 
