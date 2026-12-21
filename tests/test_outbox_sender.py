@@ -72,7 +72,7 @@ async def test_retry_after_honored(tmp_path):
 # --- helpers ---------------------------------------------------------------
 
 
-def built(path, transports, max_attempts=10, audit=AuditLogger):
+def built(path, transports, max_attempts=10, audit=AuditLogger, **sender_options):
     """The plan's make(), plus the database and an audit logger.
 
     `audit` is None for no audit, a class to be built on the database, or a ready object.
@@ -81,7 +81,7 @@ def built(path, transports, max_attempts=10, audit=AuditLogger):
     repo = OutboxRepo(db)
     logger = None if audit is None else audit(db, now_fn=lambda: T0) if isinstance(audit, type) else audit
     sender = OutboxSender(db=db, repo=repo, transports=transports, now_fn=lambda: T0, max_attempts=max_attempts,
-                          audit=logger)
+                          audit=logger, **sender_options)
     return SimpleNamespace(db=db, repo=repo, sender=sender)
 
 
@@ -260,6 +260,34 @@ async def test_a_dead_message_does_not_stop_the_next_one(tmp_path):
     ds = r.repo.enqueue(channel="desktop", payload={"text": "y"}, now=T0)
     assert await r.sender.process_due(T0) == 2
     assert r.repo.get(tg).status == "dead" and r.repo.get(ds).status == "sent"
+
+
+# --- a transport that does not answer, a message that is gone ---------------
+
+
+class Silent(Transport):
+    async def send(self, payload): await asyncio.sleep(3600)
+
+
+async def test_a_transport_that_does_not_answer_cannot_hold_the_loop(tmp_path, caplog):
+    r = built(tmp_path, {"telegram": Silent()}, send_timeout=0.02)
+    mid = r.repo.enqueue(channel="telegram", payload={"text": "x"}, now=T0)
+    with caplog.at_level(logging.WARNING, logger="assistantd.outbox_sender"):
+        assert await asyncio.wait_for(r.sender.process_due(T0), 1.0) == 1
+    m = r.repo.get(mid)
+    assert (m.status, m.attempts, m.next_attempt_at) == ("pending", 1, T0 + 5 * SECOND)
+    assert "within 0.02" in m.last_error and audit_rows(r.db) == []
+
+
+async def test_a_message_discarded_while_its_send_was_in_flight_leaves_no_trace(tmp_path):
+    class Discarding(Transport):
+        async def send(self, payload):
+            r.repo.discard_pending("reminder:7")        # the user finished the reminder meanwhile
+            raise PermanentDeliveryError("too late")
+    r = built(tmp_path, {"telegram": Discarding()})
+    r.repo.enqueue(channel="telegram", payload={"text": "x"}, dedup_key="reminder:7:0:telegram", now=T0)
+    assert await r.sender.process_due(T0) == 1
+    assert audit_rows(r.db) == [] and r.repo.count_dead() == 0
 
 
 # --- run loop --------------------------------------------------------------

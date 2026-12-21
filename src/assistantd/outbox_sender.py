@@ -1,5 +1,6 @@
 """Outbox sender (spec §10.4, §11.3): delivers queued messages one by one, retries, keeps dead letters."""
 
+import asyncio
 import logging
 from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
@@ -16,6 +17,8 @@ log = logging.getLogger(__name__)
 RETRY_BASE_SECONDS = 5.0
 RETRY_MAX_SECONDS = 3600.0
 NO_TRANSPORT = "no transport"
+# A desktop notification is of no use once it is late: one attempt, then dead.
+SINGLE_ATTEMPT_CHANNELS = frozenset({"desktop"})
 
 
 def retry_delay(retry_after: float | None, attempts: int) -> float:
@@ -30,7 +33,11 @@ class OutboxSender(DueHandler):
 
     A message whose channel has no transport, a desktop message, a permanent error or the last
     allowed attempt makes it dead, with one audit row. `run()` is the scheduler loop with this
-    sender as its only handler, so `wake()` and `stop()` mean what they mean there.
+    sender as its only handler.
+
+    `wake()` reaches the loop started by `run()` and nothing else. A sender that is served by
+    another scheduler, as one of its handlers and without `run()`, gets nothing from `wake()`:
+    wire `on_outbox` to that scheduler's `wake` instead.
     """
 
     def __init__(
@@ -42,6 +49,7 @@ class OutboxSender(DueHandler):
         now_fn: Callable[[], datetime] = utc_now,
         audit: AuditLogger | None = None,
         max_attempts: int = 10,
+        send_timeout: float = 30.0,
     ) -> None:
         self._db = db
         self._repo = repo
@@ -49,11 +57,12 @@ class OutboxSender(DueHandler):
         self._now = now_fn
         self._audit = audit
         self._max_attempts = max_attempts
+        self._send_timeout = send_timeout
         self._loop: Scheduler | None = None
         self._stopped = False
 
     def wake(self) -> None:
-        """Ask for a new look; call whenever a message may have been queued."""
+        """Ask for a new look; call whenever a message may have been queued (see the class docstring)."""
         if self._loop is not None:
             self._loop.wake()
 
@@ -92,12 +101,16 @@ class OutboxSender(DueHandler):
         if transport is None:
             self._kill(message, attempts=message.attempts, error=NO_TRANSPORT)
             return
+        attempt = "outbox message %s (%s) was not delivered, attempt %s of %s: %s"
         try:
-            await transport.send(message.payload)
+            # No transport may hold the loop, and with it the scheduler, for longer than this.
+            await asyncio.wait_for(transport.send(message.payload), timeout=self._send_timeout)
         except DeliveryError as exc:
             error, retryable, retry_after = str(exc), exc.retryable, exc.retry_after
-            log.warning("outbox message %s (%s) was not delivered, attempt %s of %s: %s",
-                        message.id, message.channel, message.attempts + 1, self._max_attempts, error)
+            log.warning(attempt, message.id, message.channel, message.attempts + 1, self._max_attempts, error)
+        except TimeoutError:
+            error, retryable, retry_after = f"no answer from {message.channel} within {self._send_timeout:g} s", True, None
+            log.warning(attempt, message.id, message.channel, message.attempts + 1, self._max_attempts, error)
         except Exception as exc:
             # Not the verdict of a channel: its text may quote a request URL with a token in it.
             error, retryable, retry_after = f"{type(exc).__name__} while sending", True, None
@@ -105,8 +118,10 @@ class OutboxSender(DueHandler):
         else:
             self._repo.mark_sent(message.id, now=now)
             return
+        if self._repo.get(message.id) is None:
+            return                    # discarded while the send was in flight: nothing is left to record
         attempts = message.attempts + 1
-        if message.channel == "desktop" or not retryable or attempts >= self._max_attempts:
+        if message.channel in SINGLE_ATTEMPT_CHANNELS or not retryable or attempts >= self._max_attempts:
             self._kill(message, attempts=attempts, error=error)
             return
         delay = retry_delay(retry_after, attempts)

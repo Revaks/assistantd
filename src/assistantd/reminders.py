@@ -34,13 +34,14 @@ def _checked_text(text: Any) -> str:
     return text
 
 
-def _require_aware(value: Any) -> None:
+def _require_aware(value: Any, name: str) -> None:
     """The repository stores UTC; this only refuses a time it could not place on the timeline."""
     if not isinstance(value, datetime) or value.utcoffset() is None:
-        raise ValueError("reminder due_at must be a timezone-aware datetime")
+        raise ValueError(f"{name} must be a timezone-aware datetime")
 
 
 def _keyboard(reminder_id: int) -> list[list[dict]]:
+    # The shape the Telegram channel sends and its callback handler parses (plan Tasks 6, 10, 11).
     return [
         [{"text": "Готово", "callback_data": f"reminder:done:{reminder_id}"}],
         [{"text": "Отложить 10 мин", "callback_data": f"reminder:snooze:{reminder_id}:10"}],
@@ -83,7 +84,7 @@ class ReminderService(DueHandler):
 
     def create(self, *, text: str, due_at: datetime, created_by: str) -> Reminder:
         text = _checked_text(text)
-        _require_aware(due_at)
+        _require_aware(due_at, "reminder due_at")
         with self._db.transaction():
             reminder = self._repo.add(text=text, due_at=due_at, created_by=created_by, now=self._now())
             self._audit_write(actor_id=created_by, action="reminders.create", target=str(reminder.id))
@@ -116,6 +117,7 @@ class ReminderService(DueHandler):
         them or the other way round; an error while queuing propagates and leaves it pending
         for the scheduler's next attempt.
         """
+        _require_aware(now, "reminder clock")
         for reminder in self._repo.due_pending(now):
             self._notify(reminder, now)
 

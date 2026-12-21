@@ -353,7 +353,7 @@ async def test_fire_due_with_nothing_to_do_touches_nothing(tmp_path):
 async def test_fire_due_rejects_a_clock_without_a_timezone(tmp_path):
     svc, repo, *_ = make(tmp_path)
     svc.create(text="tea", due_at=T0, created_by="user")
-    with pytest.raises(ValueError): await svc.fire_due(T0.replace(tzinfo=None))
+    with pytest.raises(ValueError, match="timezone-aware"): await svc.fire_due(T0.replace(tzinfo=None))
     assert repo.list()[0].status == "pending"
 
 

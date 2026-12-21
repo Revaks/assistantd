@@ -1,3 +1,6 @@
+import asyncio
+import os
+
 import pytest
 
 from assistantd.channels.desktop import DesktopChannel
@@ -137,6 +140,14 @@ async def test_a_non_zero_exit_is_a_permanent_error_naming_the_status():
     assert "my private note" not in str(exc.value)          # the text of a note is not an error message
 
 
+@pytest.mark.parametrize("payload", [{}, {"severity": "info"}, {"text": "   "}, {"text": None}])
+async def test_a_notification_without_text_is_refused_without_running_anything(payload):
+    runner = Recorder()
+    with pytest.raises(PermanentDeliveryError):
+        await DesktopChannel(enabled=True, runner=runner, env={}).send(payload)
+    assert runner.calls == []
+
+
 # --- the real runner -------------------------------------------------------
 
 
@@ -162,3 +173,22 @@ async def test_the_real_runner_shows_a_text_starting_with_a_dash(tmp_path):
     binary = script(tmp_path / "copycat", f'printf "%s" "$5" > "{seen}"\nexit 0')
     await DesktopChannel(enabled=True, binary=binary, env={}).send({"text": "-5 degrees outside"})
     assert seen.read_text() == "-5 degrees outside"
+
+
+async def test_a_binary_that_does_not_answer_is_given_up_and_killed_with_what_it_started(tmp_path):
+    pid_file = tmp_path / "pid"
+    # The binary is a wrapper whose real work is a child of its own: both have to go.
+    sleepy = script(tmp_path / "sleepy", f'sleep 30 &\necho $! > "{pid_file}"\nwait')
+    with pytest.raises(PermanentDeliveryError) as exc:
+        await asyncio.wait_for(
+            DesktopChannel(enabled=True, binary=sleepy, timeout=0.05, env={}).send({"text": "hello"}), 5.0)
+    assert "0.05" in str(exc.value)
+    pid = int(pid_file.read_text())
+    for _ in range(200):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError(f"what the binary started is still running as pid {pid}")
