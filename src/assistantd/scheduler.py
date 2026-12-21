@@ -32,38 +32,46 @@ class Scheduler:
         self._handlers = list(handlers)
         self._now = now
         self._max_sleep_seconds = max_sleep_seconds
+        # Loop time until which a handler that raised is neither asked nor fired.
+        self._left_alone: list[float | None] = [None] * len(self._handlers)
         self._wake = asyncio.Event()
         self._stopped = False
-        self._retry_later = False
 
     def wake(self) -> None:
-        """Ask the loop to read the deadlines again; call whenever one may have moved."""
+        """Ask for a new look at the deadlines; call whenever one may have moved.
+
+        Call it from the thread of the event loop: a wake from another thread would set the
+        flag but could not interrupt the wait.
+        """
         self._wake.set()
 
     def stop(self) -> None:
+        """End `run()`. Final: a scheduler does not run twice."""
         self._stopped = True
         self._wake.set()
 
     async def tick(self, now: datetime | None = None) -> float | None:
         """Fire every handler whose deadline has passed; return the seconds until the earliest one.
 
-        A handler whose call raised is left out of this tick's wait, so one broken handler cannot
-        make the loop spin: `run` comes back to it with a later tick, or after `max_sleep_seconds`
-        when nothing else is due.
+        A handler that raised is left alone for `max_sleep_seconds` and takes no part in the ticks
+        until then, so one broken handler can neither spin the loop nor hold back the others.
         """
         current = self._now() if now is None else now
+        clock = asyncio.get_running_loop().time()
         earliest: datetime | None = None
-        self._retry_later = False
-        for handler in self._handlers:
-            due = self._deadline(handler)
+        for index, handler in enumerate(self._handlers):
+            until = self._left_alone[index]
+            if until is not None and until > clock:
+                continue
+            due = self._deadline(handler, index)
             if due is not None and due <= current:
                 try:
                     await handler.fire_due(current)
                 except Exception:
                     log.exception("scheduler handler %s failed", type(handler).__name__)
-                    self._retry_later = True
+                    self._leave_alone(index)
                     continue
-                due = self._deadline(handler)
+                due = self._deadline(handler, index)
             if due is not None and (earliest is None or due < earliest):
                 earliest = due
         if earliest is None:
@@ -76,39 +84,39 @@ class Scheduler:
         Sleeps are capped so that a clock jump or a suspended laptop is noticed within
         max_sleep_seconds even when the next deadline is far away.
         """
-        looked_again = False
         while not self._stopped:
             self._wake.clear()
             delay = await self.tick()
-            if self._stopped:
-                break
-            if self._wake.is_set() and not looked_again:
-                # A handler asked for a new look while the tick ran, so a deadline read before it
-                # may be stale. Granted once in a row, and the waits below are always entered
-                # with the event clear: wait_for() on a set event returns at once without a
-                # single turn to the event loop, which would starve everything else on it.
-                self._wake.clear()
-                looked_again = True
-                await asyncio.sleep(0)
-                continue
-            looked_again = False
-            self._wake.clear()                  # the wake spent on the extra look is not waited for
-            if delay is None and not self._retry_later:
+            # A wake raised while the tick ran means a deadline read earlier in the tick may be
+            # stale: it earns one more look, after the minimum pause. Every wait is entered with
+            # the event clear, so a handler that wakes on each of its attempts can neither spin
+            # the loop nor starve everything else on it, and no wake is ever dropped.
+            woken = self._wake.is_set()
+            self._wake.clear()
+            again_in = self._left_alone_for()
+            if not woken and delay is None and again_in is None:
                 await self._wake.wait()
                 continue
-            if delay is None:
-                pause = self._max_sleep_seconds            # nothing due: retry the failure later
-            else:
-                pause = min(max(delay, MIN_SLEEP_SECONDS), self._max_sleep_seconds)
+            waits = [self._max_sleep_seconds, *(x for x in (delay, again_in) if x is not None)]
+            pause = MIN_SLEEP_SECONDS if woken else max(min(waits), MIN_SLEEP_SECONDS)
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=pause)
             except TimeoutError:
                 pass
 
-    def _deadline(self, handler: DueHandler) -> datetime | None:
+    def _deadline(self, handler: DueHandler, index: int) -> datetime | None:
         try:
             return handler.next_due()
         except Exception:
             log.exception("scheduler handler %s could not report its deadline", type(handler).__name__)
-            self._retry_later = True
+            self._leave_alone(index)
             return None
+
+    def _leave_alone(self, index: int) -> None:
+        self._left_alone[index] = asyncio.get_running_loop().time() + self._max_sleep_seconds
+
+    def _left_alone_for(self) -> float | None:
+        """Seconds until the first handler that raised may be asked again."""
+        clock = asyncio.get_running_loop().time()
+        waits = [until - clock for until in self._left_alone if until is not None and until > clock]
+        return min(waits) if waits else None
