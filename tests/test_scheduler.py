@@ -483,7 +483,8 @@ async def test_a_failed_handler_is_asked_again_as_soon_as_its_interval_is_over(c
             if len(self.fired) == 1: raise RuntimeError("boom")
             self.due = None
     h = Flaky(T0)
-    s = Scheduler([h], now=lambda: T0, max_sleep_seconds=0.05)
+    interval = 0.2                   # long enough that a stalled event loop cannot push the measure out of the window
+    s = Scheduler([h], now=lambda: T0, max_sleep_seconds=interval)
     task = asyncio.create_task(s.run())
     try:
         with caplog.at_level(logging.ERROR, logger="assistantd.scheduler"):
@@ -491,7 +492,8 @@ async def test_a_failed_handler_is_asked_again_as_soon_as_its_interval_is_over(c
                 if len(h.fired) >= 2: break
                 await asyncio.sleep(0.005)
         assert len(h.fired) == 2
-        assert 0.045 <= h.fired[1] - h.fired[0] <= 0.095     # the interval itself, not twice of it
+        waited = h.fired[1] - h.fired[0]
+        assert interval * 0.9 <= waited <= interval * 1.9       # the interval itself, not twice of it
     finally:
         s.stop()
         await asyncio.wait_for(task, 1.0)
