@@ -1,5 +1,9 @@
 """Reminders table (spec §6.2): rows come back as immutable `Reminder` objects in UTC."""
 
+# Up to Python 3.13 annotations are evaluated where they are written: the method `list` below
+# would shadow the builtin for every later `list[...]` in this class, and the package would not import.
+from __future__ import annotations
+
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta

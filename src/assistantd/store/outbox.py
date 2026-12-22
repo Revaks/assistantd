@@ -109,5 +109,16 @@ class OutboxRepo:
             "DELETE FROM outbox WHERE status = 'sent' AND sent_at < ?", (format_utc(before),))
         return cursor.rowcount
 
+    def discard_pending(self, subject: str) -> int:
+        """Delete the messages still waiting under `dedup_key` "<subject>:..."; returns how many.
+
+        Sent and dead ones stay: they are history. The range keeps the index in use and stops at
+        the subject, so "reminder:12" never reaches "reminder:120".
+        """
+        cursor = self._db.conn.execute(
+            "DELETE FROM outbox WHERE status = 'pending' AND dedup_key >= ? AND dedup_key < ?",
+            (f"{subject}:", f"{subject};"))
+        return cursor.rowcount
+
     def _count(self, status: str) -> int:
         return self._db.conn.execute("SELECT COUNT(*) FROM outbox WHERE status = ?", (status,)).fetchone()[0]
