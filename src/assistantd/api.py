@@ -160,7 +160,7 @@ class Api:
         p = _AddParams.model_validate(params)
         try:
             due = parse_reminder_due(at=p.at, in_=p.in_, now=self._now())
-        except (ValueError, OverflowError) as exc:     # OverflowError: the duration does not fit after now
+        except ValueError as exc:
             raise RpcError(JSONRPC_INVALID_PARAMS, f"{'in' if p.in_ is not None else 'at'}: {exc}") from None
         try:
             reminder = self._reminders.create(text=p.text, due_at=due, created_by="user")

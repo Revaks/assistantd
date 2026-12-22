@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import sqlite3
 import time
 from types import SimpleNamespace
 
@@ -242,6 +243,39 @@ async def test_updates_are_taken_in_order_and_the_offset_follows_the_last_one(tm
     # While an update is being taken, the stored offset still names the one before it:
     # an update is never skipped because it was counted before it was handled.
     assert seen.sees == [None, "6", "7"] and MetaRepo(s.db).get("telegram_offset") == "8"
+
+
+async def test_when_the_offset_cannot_be_stored_the_polling_goes_on_and_says_it(tmp_path, caplog):
+    class Forgetful:
+        """The store of the daemon with a bad moment: the first write fails, as one on a full disk does."""
+
+        def __init__(self, inner):
+            self.inner, self.failed = inner, False
+
+        def get(self, key):
+            return self.inner.get(key)
+
+        def set(self, key, value):
+            if not self.failed:
+                self.failed = True
+                raise sqlite3.OperationalError("database is locked")
+            self.inner.set(key, value)
+
+    db = Database(tmp_path / "s.db"); db.open(); apply_migrations(db.conn)
+    bot, seen = Bot(message(5), message(6)), Recorder()
+    ch = TelegramChannel(token=TOKEN, allowed_user_ids={1}, handler=seen, meta=Forgetful(MetaRepo(db)),
+                         bot=bot, error_backoff=0.05)
+    s = SimpleNamespace(ch=ch, db=db)
+    await ch.start()
+    try:
+        await settled(s, 7)                                # the second write works, and the polling is still there
+    finally:
+        await stopped(s)
+    assert [c["update_id"] for c in seen.calls] == [5, 6]
+    assert MetaRepo(db).get("telegram_offset") == "7"
+    failure = [record for record in caplog.records if record.exc_info]
+    assert len(failure) == 1 and "the offset could not be stored" in failure[0].getMessage()
+    assert failure[0].exc_info[0] is sqlite3.OperationalError
 
 
 async def test_the_stored_offset_says_where_to_continue(tmp_path):

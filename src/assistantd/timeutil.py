@@ -51,7 +51,11 @@ def parse_reminder_due(
     if (at is None) == (in_ is None):
         raise ValueError("expected exactly one of 'at' or 'in'")
     if in_ is not None:
-        return now + parse_duration(in_)
+        try:
+            return now + parse_duration(in_)
+        except OverflowError:
+            # It fits a timedelta, but not a date after `now`.
+            raise ValueError("duration is too large") from None
     try:
         due = datetime.fromisoformat(_text(at))
     except ValueError:
@@ -59,7 +63,11 @@ def parse_reminder_due(
         raise ValueError("expected an ISO timestamp like 2026-12-19T10:00:00Z") from None
     if due.tzinfo is None:
         due = due.replace(tzinfo=local_tz or datetime.now().astimezone().tzinfo)
-    return due.astimezone(UTC)
+    try:
+        return due.astimezone(UTC)
+    except OverflowError:
+        # It exists where it was said, at the very edge of the calendar, but not in UTC.
+        raise ValueError("the moment does not fit the calendar") from None
 
 
 def _text(value: str) -> str:

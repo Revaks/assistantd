@@ -186,7 +186,15 @@ class TelegramChannel:
                     # that always fails would stop every update after it.
                     log.exception("telegram: update %s could not be handled", getattr(update, "update_id", None))
                 offset = update.update_id + 1
-                self._meta.set(OFFSET_KEY, str(offset))
+                try:
+                    self._meta.set(OFFSET_KEY, str(offset))
+                except Exception:
+                    # Handled, but not remembered. To end here would stop the channel for good, without a
+                    # word. The offset in hand goes on; what was not stored comes back after a restart to a
+                    # handler that knows it has seen it already.
+                    log.exception("telegram: the offset could not be stored, again in %g s", self._error_backoff)
+                    await asyncio.sleep(self._error_backoff)
+                    break
 
     async def _take(self, update: Any) -> None:
         """Hand to the handler what the update says, and acknowledge a pressed button."""

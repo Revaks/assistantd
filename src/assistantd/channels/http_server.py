@@ -84,6 +84,7 @@ class HttpRpcServer:
         allowed_cidrs: Sequence[str],
         audit: AuditLogger | None = None,
         rate_limiter: AuthRateLimiter | None = None,
+        shutdown_timeout: float = 5.0,
     ) -> None:
         if not token:
             raise ValueError("the HTTP API needs a token: an empty one would let everyone in")
@@ -94,6 +95,7 @@ class HttpRpcServer:
         self._networks = [ipaddress.ip_network(cidr, strict=False) for cidr in allowed_cidrs]
         self._audit = audit
         self._rate_limiter = rate_limiter if rate_limiter is not None else AuthRateLimiter()
+        self._shutdown_timeout = shutdown_timeout
         self._runner: web.AppRunner | None = None
 
     async def start(self) -> None:
@@ -102,7 +104,7 @@ class HttpRpcServer:
         app = web.Application(client_max_size=MAX_BODY_BYTES)
         app.router.add_post("/rpc", self._handle)
         # The access log would keep the line of every request, the refused ones included.
-        runner = web.AppRunner(app, access_log=None)
+        runner = web.AppRunner(app, access_log=None, shutdown_timeout=self._shutdown_timeout)
         await runner.setup()
         try:
             await web.TCPSite(runner, self._host, self._port).start()
@@ -112,7 +114,11 @@ class HttpRpcServer:
         self._runner = runner
 
     async def stop(self) -> None:
-        """Stop listening and end the open connections. Safe to call twice."""
+        """Stop listening and end the open connections. Safe to call twice.
+
+        A request that is being answered gets `shutdown_timeout` to finish (aiohttp would give
+        it a minute); after that it is cut off, the way the other channels cut theirs off at once.
+        """
         runner, self._runner = self._runner, None
         if runner is not None:
             await runner.cleanup()

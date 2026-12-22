@@ -180,7 +180,10 @@ async def test_every_command_gets_exactly_one_answer_through_the_outbox(tmp_path
 
 @pytest.mark.parametrize("text, expected", [
     ("/remind in 30x bad", "Ошибка: «30x» — не похоже на интервал. Пример: 30m, 2h, 1d."),
+    ("/remind in 9999999d чай", "Ошибка: «9999999d» — не похоже на интервал. Пример: 30m, 2h, 1d."),
     ("/remind at завтра bad", "Ошибка: «завтра» — не похоже на дату и время. Пример: 2026-12-20T09:00."),
+    ("/remind at 9999-12-31T23:30:00-01:00 чай",
+     "Ошибка: «9999-12-31T23:30:00-01:00» — не похоже на дату и время. Пример: 2026-12-20T09:00."),
     ("/remind in 10m " + "д" * 5000, "Ошибка: напоминание не создано ("),
 ])
 async def test_a_remind_that_cannot_be_understood_changes_nothing_and_says_why(tmp_path, text, expected):

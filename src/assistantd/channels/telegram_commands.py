@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-from ..audit import AuditLogger
 from ..reminders import InvalidReminderStateError, ReminderNotFoundError, Reminder, ReminderService
 from ..store.db import Database
 from ..store.outbox import OutboxRepo
@@ -88,7 +87,6 @@ class TelegramCommandHandler:
         processed: ProcessedRepo,
         allowed_user_ids: set[int],
         status_provider: Callable[[], str],
-        audit: AuditLogger | None = None,
         now: Callable[[], datetime] = utc_now,
         on_change: Callable[[], None] = lambda: None,
         on_outbox: Callable[[], None] = lambda: None,

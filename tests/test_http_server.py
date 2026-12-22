@@ -1,14 +1,15 @@
 """HTTP JSON-RPC server (plan Task 9): the plan's tests verbatim, then the failure modes of the spec."""
 
+import asyncio
 import ipaddress
 import json
 import logging
 import socket
-
+import time
 from types import SimpleNamespace
 
 import pytest
-from aiohttp import ClientConnectorError, ClientSession, TCPConnector
+from aiohttp import ClientConnectionError, ClientConnectorError, ClientSession, TCPConnector
 
 from assistantd.audit import AuditLogger
 from assistantd.channels.http_server import MAX_BODY_BYTES, AuthRateLimiter, HttpRpcServer, _peer_address
@@ -253,6 +254,27 @@ async def test_stop_is_safe_at_any_time_and_the_port_is_free_after_it(tmp_path):
     await server.stop()                                    # twice
     with pytest.raises(ClientConnectorError):
         await post(f"http://127.0.0.1:{port}/rpc", headers=BEARER)
+
+
+async def test_stop_lets_a_request_in_flight_finish_only_as_long_as_it_was_told(tmp_path):
+    never = asyncio.Event()
+    waiting = RpcDispatcher()
+    waiting.register("wait", lambda p: never.wait())        # a method that has not answered yet
+    s = await opened(tmp_path, dispatcher=waiting, shutdown_timeout=0.2)
+    session = ClientSession()
+    pending = asyncio.create_task(session.post(s.url, data=BODY.replace("ping", "wait"), headers=BEARER))
+    await asyncio.sleep(0.05)                               # the server is inside the method by now
+    started = time.monotonic()
+    try:
+        await asyncio.wait_for(s.server.stop(), 5.0)       # not the minute aiohttp waits on its own
+        taken = time.monotonic() - started
+        with pytest.raises(ClientConnectionError):
+            await asyncio.wait_for(pending, 5.0)           # the request that was not answered is cut off
+    finally:
+        pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+        await session.close()
+    assert 0.15 <= taken <= 4.0
 
 
 async def test_the_server_cannot_be_started_twice(tmp_path):

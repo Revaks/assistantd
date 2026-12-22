@@ -24,8 +24,9 @@ def peer_uid(writer: asyncio.StreamWriter) -> int:
 def _private_directory(directory: Path) -> None:
     """Create the directory, with whatever parents it lacks, for the owner only.
 
-    An existing directory is not touched, only checked: one that group or others can write
-    into would let them put a socket of their own under our name.
+    An existing directory is not touched, only checked: the owner alone may use it (0700, spec §10.1).
+    One that others can enter would show them the socket; one they can write into could hold
+    a socket of their own under our name.
     """
     missing: list[Path] = []
     level = directory
@@ -34,8 +35,8 @@ def _private_directory(directory: Path) -> None:
         level = level.parent
     for level in reversed(missing):
         level.mkdir(mode=0o700)                # nothing in it for the umask to take away
-    if directory.stat().st_mode & 0o022:
-        raise RuntimeError(f"{directory} is writable by group or others")
+    if directory.stat().st_mode & 0o077:
+        raise RuntimeError(f"{directory} is not private: group or others may use it (expected 0700)")
 
 
 class UnixRpcServer:
@@ -47,6 +48,7 @@ class UnixRpcServer:
         self._max_line_bytes = max_line_bytes
         self._server: asyncio.AbstractServer | None = None
         self._connections: set[asyncio.Task[None]] = set()
+        self._stopping = False                         # said by stop(): what comes after it is not served
 
     async def start(self) -> None:
         """Listen on the socket; a leftover socket of an earlier run is replaced.
@@ -56,6 +58,7 @@ class UnixRpcServer:
         """
         if self._server is not None:
             raise RuntimeError("the control server is already running")
+        self._stopping = False
         _private_directory(self._path.parent)
         try:
             found = self._path.lstat()
@@ -67,6 +70,8 @@ class UnixRpcServer:
             self._path.unlink()
         self._server = await asyncio.start_unix_server(
             self._serve, path=str(self._path), limit=self._max_line_bytes)
+        # Until then the socket had what the umask left (0755 under the usual one). Nothing of ours runs
+        # between the two lines, and a stranger who connects in that moment is refused by the uid check.
         os.chmod(self._path, 0o600)
 
     async def stop(self) -> None:
@@ -78,6 +83,7 @@ class UnixRpcServer:
         server, self._server = self._server, None
         if server is None:
             return                                   # never started: nothing here is ours
+        self._stopping = True                        # before anything else: a task that starts later reads it
         server.close()
         here = asyncio.current_task()
         serving = [task for task in self._connections if task is not here]
@@ -94,6 +100,8 @@ class UnixRpcServer:
         task = asyncio.current_task()
         self._connections.add(task)
         try:
+            if self._stopping:
+                return                               # accepted a moment before stop(): closed, not served
             uid = peer_uid(writer)
             if uid != os.getuid():
                 log.warning("control socket: a connection from uid %d was refused", uid)

@@ -103,15 +103,29 @@ async def test_the_socket_directories_are_created_for_the_owner_only(tmp_path):
         await srv.stop()
 
 
-async def test_a_directory_others_can_write_into_refuses_the_start_and_is_left_as_it_is(tmp_path):
+@pytest.mark.parametrize("mode", [0o770, 0o755, 0o777, 0o711, 0o701, 0o1777])
+async def test_a_directory_that_is_not_for_the_owner_alone_refuses_the_start_and_is_left_as_it_is(tmp_path, mode):
     directory = tmp_path / "run"
     directory.mkdir()
-    os.chmod(directory, 0o770)              # writable by the group: a socket of somebody else could appear here
+    os.chmod(directory, mode)               # somebody made it, and not for the owner alone (spec: the directory is 0700)
     srv = UnixRpcServer(directory / "control.sock", PING)
-    with pytest.raises(RuntimeError, match="writable by group or others"):
+    with pytest.raises(RuntimeError, match="not private"):
         await srv.start()
-    assert stat.S_IMODE(os.stat(directory).st_mode) == 0o770      # not ours to change
+    assert stat.S_IMODE(os.stat(directory).st_mode) == mode      # not ours to change
     assert not (directory / "control.sock").exists()
+
+
+@pytest.mark.parametrize("mode", [0o700, 0o1700])
+async def test_a_directory_that_is_already_private_is_used_as_it_is(tmp_path, mode):
+    directory = tmp_path / "run"
+    directory.mkdir()
+    os.chmod(directory, mode)
+    srv = UnixRpcServer(directory / "control.sock", PING)
+    await srv.start()
+    try:
+        assert stat.S_IMODE(os.stat(directory).st_mode) == mode
+    finally:
+        await srv.stop()
 
 
 async def test_a_stale_socket_is_replaced_but_nothing_else_at_the_path_is_touched(tmp_path):
@@ -262,6 +276,42 @@ async def test_stop_ends_the_open_connections_and_leaves_no_socket_behind(tmp_pa
     assert not sock.exists()
     assert not [task for task in asyncio.all_tasks() if task.get_coro().__qualname__.endswith("UnixRpcServer._serve")]
     await asyncio.wait_for(srv.stop(), 5.0)                   # a second stop changes nothing
+
+
+async def test_a_connection_that_came_a_moment_before_the_stop_is_closed_and_not_served(tmp_path):
+    calls = []
+    d = RpcDispatcher()
+    d.register("ping", lambda p: calls.append(p) or {"pong": 0})
+    sock = tmp_path / "control.sock"
+    srv = UnixRpcServer(sock, d)
+    srv._stopping = True                              # what stop() says before anything else
+    ours, theirs = socket.socketpair()
+    theirs.settimeout(5.0)
+    theirs.sendall(call("ping"))                     # the request is already on its way
+    try:
+        reader, writer = await asyncio.open_connection(sock=ours)
+        await asyncio.wait_for(srv._serve(reader, writer), 5.0)   # it does not wait for a request to end
+        await asyncio.wait_for(writer.wait_closed(), 5.0)          # and the close has reached the kernel by now
+        try:
+            ended = theirs.recv(1)                   # the connection was closed
+        except ConnectionResetError:
+            ended = b""                              # with our request unread: the kernel says so with a reset
+        assert ended == b""
+        assert calls == []                            # and nothing in it was read
+    finally:
+        theirs.close()
+    await srv.start()                                 # the stop is forgotten by the next start, said by every stop
+    assert srv._stopping is False
+    await srv.stop()
+    assert srv._stopping is True
+    await srv.start()
+    try:
+        r, w = await connect(sock)
+        w.write(call("ping")); await w.drain()
+        assert (await answered(r))["result"] == {"pong": 0}
+        await closed(w)
+    finally:
+        await srv.stop()
 
 
 async def test_a_server_that_never_started_stops_without_touching_what_is_there(tmp_path):
