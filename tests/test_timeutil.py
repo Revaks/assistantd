@@ -73,6 +73,14 @@ def test_parse_reminder_due_rejects_malformed_schedule():
         parse_reminder_due(at=None, in_="30x", now=now)
 
 
+@pytest.mark.parametrize("bad", ["tomorrow", "tomorrow at noon", "2026-13-45T10:00:00Z", "10:00", ""])
+def test_parse_reminder_due_says_what_it_expected_and_never_what_it_was_given(bad):
+    now = datetime(2026, 12, 19, 9, 0, tzinfo=timezone.utc)
+    with pytest.raises(ValueError) as caught:
+        parse_reminder_due(at=bad, in_=None, now=now)
+    assert str(caught.value) == "expected an ISO timestamp like 2026-12-19T10:00:00Z"
+
+
 def test_utc_format_roundtrip_keeps_milliseconds():
     dt = datetime(2026, 12, 19, 9, 30, 0, 123000, tzinfo=timezone.utc)
     assert format_utc(dt) == "2026-12-19T09:30:00.123Z"

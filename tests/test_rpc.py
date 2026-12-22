@@ -6,7 +6,7 @@ import logging
 from datetime import datetime
 
 import pytest
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from assistantd.rpc import (
     APP_ERR_NOT_FOUND,
@@ -149,8 +149,29 @@ async def test_a_validation_error_names_the_fields_and_rules_but_never_the_value
     raw = '{"jsonrpc":"2.0","id":1,"method":"snooze","params":{"minutes":"hunter2","extra":1}}'
     answer = json.loads(await d.handle_line(raw))
     assert answer["error"]["code"] == JSONRPC_INVALID_PARAMS
-    assert "minutes" in answer["error"]["message"] and "extra" in answer["error"]["message"]
+    minutes_rule, extra_rule = answer["error"]["message"].split("; ")
+    assert minutes_rule.startswith("minutes: ") and extra_rule == "extra: Extra inputs are not permitted"
     assert "hunter2" not in answer["error"]["message"]
+
+
+async def test_a_rule_of_the_model_itself_is_said_as_it_is():
+    class Params(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        at: str | None = None
+        in_: str | None = Field(default=None, alias="in")
+
+        @model_validator(mode="after")
+        def one_way_to_say_when(self) -> "Params":
+            if (self.at is None) == (self.in_ is None):
+                raise ValueError("exactly one of 'at' or 'in' is needed")
+            return self
+
+    d = RpcDispatcher()
+    d.register("add", lambda p: Params.model_validate(p))
+    for params in ({"at": "tomorrow", "in": "5m"}, {}):
+        answer = json.loads(await d.handle_line(json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "add", "params": params})))
+        assert answer["error"]["message"] == "exactly one of 'at' or 'in' is needed"
 
 
 async def test_any_other_exception_is_an_internal_error_and_the_log_names_the_method_not_the_detail(caplog):

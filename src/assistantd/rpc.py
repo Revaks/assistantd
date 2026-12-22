@@ -37,7 +37,12 @@ class RpcError(Exception):
 
 def _validation_message(exc: ValidationError) -> str:
     """Field and rule only: pydantic's full text quotes the input value."""
-    return "; ".join(f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors())
+    parts = []
+    for error in exc.errors():
+        field = ".".join(str(part) for part in error["loc"])
+        rule = error["msg"].removeprefix("Value error, ")       # a rule of the model itself: said as it is
+        parts.append(f"{field}: {rule}" if field else rule)
+    return "; ".join(parts)
 
 
 def _is_id(value: Any) -> bool:

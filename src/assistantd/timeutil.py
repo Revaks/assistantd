@@ -52,7 +52,11 @@ def parse_reminder_due(
         raise ValueError("expected exactly one of 'at' or 'in'")
     if in_ is not None:
         return now + parse_duration(in_)
-    due = datetime.fromisoformat(_text(at))
+    try:
+        due = datetime.fromisoformat(_text(at))
+    except ValueError:
+        # Our own wording: Python's quotes the value it was given, and differs between versions.
+        raise ValueError("expected an ISO timestamp like 2026-12-19T10:00:00Z") from None
     if due.tzinfo is None:
         due = due.replace(tzinfo=local_tz or datetime.now().astimezone().tzinfo)
     return due.astimezone(UTC)
