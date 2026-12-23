@@ -1551,7 +1551,7 @@ async def test_stopping_the_daemon_cancels_a_running_manual_command(tmp_path, fa
         handler = fake_telegram.made[-1].handler
         assert await handler.handle_update(update_id=1, user_id=1, chat_id=1, chat_type="private",
                                            text="/run backup") is True
-        await executor.started.wait()
+        await asyncio.wait_for(executor.started.wait(), 2.0)
         await asyncio.wait_for(d.stop(), 5.0)
         assert executor.cancelled is True
         assert handler._tasks == set()

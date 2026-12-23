@@ -202,7 +202,7 @@ async def test_double_approve_while_running_runs_once(tmp_path):
     await send(s, 1, "/run backup")
     s.executor.gate = asyncio.Event()
     assert await send(s, 2, callback_data="manual:approve:1") is True
-    await s.executor.started.wait()
+    await asyncio.wait_for(s.executor.started.wait(), 2.0)
     row = s.confirmations.get(1)
     assert (row.status, row.resolved_at) == (APPROVED, None)
     assert await send(s, 3, callback_data="manual:approve:1") is True
@@ -510,7 +510,7 @@ async def test_shutdown_cancels_a_running_command_and_leaves_the_confirmation_un
     s = build(tmp_path, confirm=False)
     s.executor.gate = asyncio.Event()
     assert await send(s, 1, "/run backup") is True
-    await s.executor.started.wait()
+    await asyncio.wait_for(s.executor.started.wait(), 2.0)
     await s.handler.shutdown()
     assert s.executor.cancelled is True
     assert s.handler._tasks == set()
@@ -522,7 +522,7 @@ async def test_shutdown_cancels_a_running_command_and_leaves_the_confirmation_un
     await send(s2, 2, "/run backup")
     s2.executor.gate = asyncio.Event()
     assert await send(s2, 3, callback_data="manual:approve:1") is True
-    await s2.executor.started.wait()
+    await asyncio.wait_for(s2.executor.started.wait(), 2.0)
     await s2.handler.shutdown()
     row = s2.confirmations.get(1)
     assert (row.status, row.resolved_at) == (APPROVED, None)   # остаётся незавершённым: рестарт пометит interrupted

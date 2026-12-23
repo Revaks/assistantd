@@ -145,7 +145,6 @@ async def execute_command(
         try:
             await asyncio.wait_for(proc.wait(), timeout=timeout_seconds + grace_seconds)
         except TimeoutError:
-            timed_out = True
             _kill_group(proc)
             await proc.wait()
     except asyncio.CancelledError:

@@ -206,6 +206,11 @@ def outcome_prepared(kind, target, timeout=30, max_output=4096):
     return PreparedCommand(kind=kind, target=target, argv=(), timeout_seconds=timeout, max_output=max_output)
 
 
+def test_a_timed_out_outcome_is_never_ok_even_with_a_zero_code():
+    assert ManualOutcome(exit_code=0, timed_out=True).ok is False
+    assert ManualOutcome(exit_code=0).ok is True
+
+
 def test_format_outcome_success_and_failure_texts():
     script = outcome_prepared(KIND_SCRIPT, "backup", 30, 65536)
     ok = format_outcome(script, ManualOutcome(exit_code=0, stdout="готово\n"))
