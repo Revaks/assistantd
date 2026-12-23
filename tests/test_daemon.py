@@ -1470,14 +1470,23 @@ def _insert_confirmation(p, *, kind, def_id, payload, status, created_at, expire
     con.close()
 
 
-async def test_startup_recovery_expires_interrupted_and_overdue_manual_confirmations(tmp_path, fake_telegram):
+async def test_startup_recovery_expires_interrupted_and_overdue_manual_confirmations(tmp_path, fake_telegram,
+                                                                                      monkeypatch):
+    from assistantd import manual_run
+    stopped_units = []
+
+    async def fake_stop_unit(unit):
+        stopped_units.append(unit)
+
+    monkeypatch.setattr(manual_run, "_stop_unit", fake_stop_unit)
     p = telegram_paths(tmp_path)
     d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
     await d.start()
     await stopped(d)
     now = utc_now()
     _insert_confirmation(
-        p, kind="manual_shell", def_id="shell", payload={"command": "echo hi", "chat_id": 1},
+        p, kind="manual_shell", def_id="shell",
+        payload={"command": "echo hi", "chat_id": 1, "unit": "assistantd-manual-crashed"},
         status="approved", created_at=now - timedelta(minutes=1), expires_at=now + timedelta(minutes=5))
     _insert_confirmation(
         p, kind="manual_run", def_id="backup", payload={"script": "backup", "args": [], "chat_id": 1},
@@ -1488,6 +1497,7 @@ async def test_startup_recovery_expires_interrupted_and_overdue_manual_confirmat
     try:
         rows = db_rows(p, "SELECT status, resolved_at IS NOT NULL FROM pending_confirmations ORDER BY id")
         assert rows == [("expired", 1), ("expired", 1)]
+        assert stopped_units == ["assistantd-manual-crashed"]      # юнит упавшего демона остановлен
         audits = db_rows(p, "SELECT action, result, detail FROM audit_log "
                             "WHERE action IN ('manual.run_script', 'manual.shell') ORDER BY id")
         assert audits == [("manual.run_script", "expired", "expired"),
@@ -1599,8 +1609,17 @@ async def test_reloading_telegram_interrupts_a_running_manual_command(tmp_path, 
         assert await handler.handle_update(update_id=2, user_id=1, chat_id=1, chat_type="private",
                                            callback_data="manual:approve:1") is True
         await asyncio.wait_for(executor.started.wait(), 2.0)
+        stopped_before_shutdown = []
+        original_shutdown = handler.shutdown
+
+        async def checked_shutdown(*args, **kwargs):
+            stopped_before_shutdown.append(fake_telegram.made[0].stopped)
+            return await original_shutdown(*args, **kwargs)
+
+        handler.shutdown = checked_shutdown
         write_secret(p, "telegram_token", "token-two")
         await d.reload_config()
+        assert stopped_before_shutdown == [1]      # старый polling остановлен до shutdown старого handler'а
         assert executor.cancelled is True
         assert db_rows(p, "SELECT status, resolved_at IS NOT NULL FROM pending_confirmations") == [("expired", 1)]
         audits = db_rows(p, "SELECT action, result, detail FROM audit_log "
@@ -1614,5 +1633,58 @@ async def test_reloading_telegram_interrupts_a_running_manual_command(tmp_path, 
         notice = next(m for channel in fake_telegram.made for m in channel.sent
                       if "прервано рестартом" in m.get("text", ""))
         assert notice["chat_id"] == 1
+    finally:
+        await stopped(d)
+
+
+async def test_turning_telegram_off_interrupts_manual_command_without_a_chat_message(tmp_path, fake_telegram):
+    from assistantd.manual_run import ManualRunner
+
+    class Holding:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.cancelled = False
+
+        async def __call__(self, argv, *, timeout_seconds, max_output, grace_seconds, unit=None):
+            self.started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+
+    p = telegram_paths(tmp_path, token="token-one")
+    write_policy(p, TELEGRAM_POLICY + "  manual:\n    confirm: true\n"
+                 "scripts:\n  backup:\n    path: scripts/backup.sh\n")
+    (p.config_dir / "scripts").mkdir(parents=True)
+    script = p.config_dir / "scripts" / "backup.sh"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    os.chmod(script, 0o755)
+    holder = {}
+    executor = Holding()
+    runner = ManualRunner(config_dir=p.config_dir, policy_provider=lambda: holder["d"]._snapshot.policy,
+                          home=tmp_path, execute=executor)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None, manual_runner=runner)
+    holder["d"] = d
+    await d.start()
+    try:
+        handler = fake_telegram.made[-1].handler
+        assert await handler.handle_update(update_id=1, user_id=1, chat_id=1, chat_type="private",
+                                           text="/run backup") is True
+        assert await handler.handle_update(update_id=2, user_id=1, chat_id=1, chat_type="private",
+                                           callback_data="manual:approve:1") is True
+        await asyncio.wait_for(executor.started.wait(), 2.0)
+        write_policy(p, "desktop:\n  enabled: true\n")          # telegram выключен
+        await d.reload_config()
+        assert executor.cancelled is True
+        assert db_rows(p, "SELECT status, resolved_at IS NOT NULL FROM pending_confirmations") == [("expired", 1)]
+        audits = db_rows(p, "SELECT action, result, detail FROM audit_log "
+                            "WHERE action LIKE 'manual.%' ORDER BY id")
+        assert audits == [("manual.run_script", "requested", "confirmation 1"),
+                          ("manual.run_script", "expired", "interrupted")]
+        # канал выключен: сообщение в чат не ставится (только аудит), никаких dead-писем
+        assert db_rows(p, "SELECT COUNT(*) FROM outbox WHERE channel = 'telegram' "
+                          "AND payload_json LIKE '%прервано%'") == [(0,)]
+        assert db_rows(p, "SELECT COUNT(*) FROM audit_log WHERE action = 'outbox.dead'") == [(0,)]
     finally:
         await stopped(d)

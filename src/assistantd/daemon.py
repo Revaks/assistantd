@@ -20,7 +20,12 @@ from .channels.base import OutboxTransport
 from .channels.desktop import DesktopChannel
 from .channels.http_server import CURRENT_SERVER, HttpRpcServer
 from .channels.telegram import TelegramChannel
-from .channels.telegram_commands import TelegramCommandHandler, expire_overdue_confirmations, recover_confirmations
+from .channels.telegram_commands import (
+    TelegramCommandHandler,
+    expire_overdue_confirmations,
+    recover_confirmations,
+    stale_manual_units,
+)
 from .channels.unix_server import UnixRpcServer
 from .config.loader import ConfigError, ConfigLoader, ConfigSnapshot
 from .housekeeping import Housekeeping
@@ -30,7 +35,7 @@ from .paths import DataPaths
 from .reminders import ReminderService
 from .rpc import RpcDispatcher
 from .scheduler import Scheduler
-from .manual_run import ManualRunner
+from .manual_run import ManualRunner, stop_units
 from .store.confirmations import ConfirmationRepo
 from .store.db import Database
 from .store.meta import MetaRepo
@@ -245,9 +250,13 @@ class Daemon:
         if was_unclean:
             self._alert("assistantd: перезапуск после сбоя")
         with self._db.transaction():
+            confirmations = ConfirmationRepo(self._db)
+            stale_units = stale_manual_units(confirmations)
             recovered = recover_confirmations(
-                confirmations=ConfirmationRepo(self._db), audit=self._audit,
+                confirmations=confirmations, audit=self._audit,
                 outbox=self._outbox_repo, now=now)
+        if stale_units:
+            await stop_units(stale_units)              # the crashed daemon could not stop them itself
         if recovered["expired"] or recovered["interrupted"]:
             self._wake_outbox()
 
@@ -610,16 +619,18 @@ class Daemon:
             except Exception as exc:
                 log.exception("assistantd: the Telegram channel could not be created")
                 self._alert(f"assistantd: канал Telegram не запущен ({type(exc).__name__})", severity="critical")
-        if old_handler is not None:
-            try:
-                await old_handler.shutdown()             # interrupted commands are queued to the new transport (if any)
-            except Exception:
-                log.exception("assistantd: the Telegram handler did not stop cleanly")
         if old is not None:
+            # stop polling first: an update delivered while the old handler shuts down would start a task
+            # that nothing can cancel afterwards; the new transport is already in place for shutdown notices
             try:
                 await old.stop()
             except Exception:
                 log.exception("assistantd: the Telegram channel did not stop cleanly")
+        if old_handler is not None:
+            try:
+                await old_handler.shutdown(notify=made)
+            except Exception:
+                log.exception("assistantd: the Telegram handler did not stop cleanly")
         if not made:
             self._telegram, self._telegram_handler = None, None
             self._transports.pop("telegram", None)

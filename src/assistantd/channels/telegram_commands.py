@@ -146,13 +146,25 @@ def expire_overdue_confirmations(
     return expired
 
 
+def stale_manual_units(confirmations: ConfirmationRepo) -> list[str]:
+    """Unit names recorded in the unfinished approvals: to stop them before marking interrupted."""
+    units: list[str] = []
+    for confirmation in confirmations.unfinished_approved():
+        unit = confirmation.payload.get("unit")
+        if isinstance(unit, str) and unit:
+            units.append(unit)
+    return units
+
+
 def interrupt_unfinished_confirmations(
     *, confirmations: ConfirmationRepo, audit: AuditLogger, outbox: OutboxRepo, now: datetime,
+    notify: bool = True,
 ) -> int:
     """Approved rows with `resolved_at IS NULL` become expired (interrupted) with audit and a message.
 
     Called on startup and when a handler is shut down (daemon stop or a Telegram restart on reload):
-    the command is never run again (fail-safe).
+    the command is never run again (fail-safe). When the Telegram channel is known to be gone
+    (`notify=False`) the chat message is not queued at all: only the audit row is written.
     """
     interrupted = 0
     for confirmation in confirmations.unfinished_approved():
@@ -162,7 +174,7 @@ def interrupt_unfinished_confirmations(
                 target=_audit_safe(confirmation.def_id), args=_confirmation_args(confirmation),
                 result="expired", detail="interrupted")
             chat_id = confirmation.payload.get("chat_id")
-            if isinstance(chat_id, int):
+            if notify and isinstance(chat_id, int):
                 outbox.enqueue(
                     channel=CHANNEL, payload={
                         "text": f"⌛ Подтверждение #{confirmation.id} ({_audit_safe(confirmation.def_id)}): "
@@ -269,11 +281,12 @@ class TelegramCommandHandler:
             await asyncio.gather(*tasks, return_exceptions=True)
             self._tasks.difference_update(tasks)
 
-    async def shutdown(self) -> None:
+    async def shutdown(self, *, notify: bool = True) -> None:
         """Cut off the manual commands that are still running (the daemon is stopping or restarting).
 
         Their confirmations would otherwise stay `approved` with NULL `resolved_at` forever: they are
-        marked interrupted (expired) with an audit row and a message, the same as startup recovery.
+        marked interrupted (expired) with an audit row and a message (when `notify` is true; a channel
+        that is being turned off has nowhere to send it).
         """
         tasks = list(self._tasks)
         for task in tasks:
@@ -285,8 +298,8 @@ class TelegramCommandHandler:
             with self._db.transaction():
                 interrupted = interrupt_unfinished_confirmations(
                     confirmations=self._confirmations, audit=self._audit, outbox=self._outbox,
-                    now=self._now())
-            if interrupted:
+                    now=self._now(), notify=notify)
+            if interrupted and notify:
                 self._on_outbox()
 
     def _spawn(self, post: Callable[[], Awaitable[None]]) -> None:
@@ -395,7 +408,8 @@ class TelegramCommandHandler:
             return _Reaction(f"Ошибка: {error}.", False)
         return self._request_manual(
             prepared, now, user_id, chat_id, action="manual.run_script", audit_args=audit_args,
-            kind=KIND_SCRIPT, def_id=name, payload={"script": name, "args": list(args), "chat_id": chat_id})
+            kind=KIND_SCRIPT, def_id=name,
+            payload={"script": name, "args": list(args), "chat_id": chat_id, "unit": prepared.unit})
 
     def _manual_shell(self, rest: str, now: datetime, user_id: int, chat_id: int) -> _Reaction:
         if not self._manual_ready():
@@ -414,7 +428,8 @@ class TelegramCommandHandler:
             return _Reaction(f"Ошибка: {error}.", False)
         return self._request_manual(
             prepared, now, user_id, chat_id, action="manual.shell", audit_args=audit_args,
-            kind=KIND_SHELL, def_id="shell", payload={"command": command, "chat_id": chat_id})
+            kind=KIND_SHELL, def_id="shell",
+            payload={"command": command, "chat_id": chat_id, "unit": prepared.unit})
 
     def _request_manual(
         self, prepared: PreparedCommand, now: datetime, user_id: int, chat_id: int, *,

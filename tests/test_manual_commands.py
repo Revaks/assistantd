@@ -14,6 +14,7 @@ from assistantd.channels.telegram_commands import (
     UNKNOWN_BUTTON,
     TelegramCommandHandler,
     recover_confirmations,
+    stale_manual_units,
 )
 from assistantd.config.models import PolicyConfig
 from assistantd.manual_run import KIND_SCRIPT, KIND_SHELL, ManualOutcome, ManualRunner
@@ -143,7 +144,9 @@ async def test_run_requests_confirmation_with_the_exact_command_and_buttons(tmp_
     assert row is not None
     assert (row.kind, row.def_type, row.def_id, row.status, row.user_id, row.channel) == (
         KIND_SCRIPT, "manual", "backup", PENDING, 1, "telegram")
-    assert row.payload == {"script": "backup", "args": ["--fast"], "chat_id": 1}
+    assert {k: v for k, v in row.payload.items() if k != "unit"} == {
+        "script": "backup", "args": ["--fast"], "chat_id": 1}
+    assert row.payload["unit"].startswith("assistantd-manual-")
     assert (row.created_at, row.expires_at) == (T0, T0 + timedelta(minutes=10))
     message = payloads(s)[0]
     assert message["chat_id"] == 1
@@ -314,8 +317,9 @@ async def test_sh_enabled_requests_confirmation_and_runs_in_the_shell(tmp_path):
     s = build(tmp_path, shell_enabled=True, shell_timeout="45s", shell_max=2048)
     assert await send(s, 1, "/sh echo -n hi") is True
     row = s.confirmations.get(1)
-    assert (row.kind, row.def_id, row.payload) == (
-        KIND_SHELL, "shell", {"command": "echo -n hi", "chat_id": 1})
+    assert (row.kind, row.def_id) == (KIND_SHELL, "shell")
+    assert {k: v for k, v in row.payload.items() if k != "unit"} == {"command": "echo -n hi", "chat_id": 1}
+    assert row.payload["unit"].startswith("assistantd-manual-")
     message = texts(s)[0]
     assert "/sh echo -n hi" in message
     assert f"рабочий каталог: {tmp_path / 'home'}" in message and "таймаут: 45 с" in message
@@ -531,6 +535,35 @@ async def test_shutdown_cancels_running_commands_and_interrupts_their_confirmati
     assert (row.status, row.resolved_at) == (EXPIRED, T0)       # остановка не оставляет approved навсегда
     assert audit_rows(s2)[-1] == ("user", "1", "manual.run_script", "backup", "expired", "interrupted")
     assert "исполнение прервано рестартом, результат неизвестен" in texts(s2)[-1]
+
+
+async def test_shutdown_without_notify_writes_no_chat_message(tmp_path):
+    s = build(tmp_path)
+    await send(s, 1, "/run backup")
+    s.executor.gate = asyncio.Event()
+    assert await send(s, 2, callback_data="manual:approve:1") is True
+    await asyncio.wait_for(s.executor.started.wait(), 2.0)
+    await s.handler.shutdown(notify=False)
+    row = s.confirmations.get(1)
+    assert (row.status, row.resolved_at) == (EXPIRED, T0)
+    assert audit_rows(s)[-1] == ("user", "1", "manual.run_script", "backup", "expired", "interrupted")
+    assert not any("прервано рестартом" in p["text"] for p in payloads(s))
+
+
+def test_stale_manual_units_lists_units_of_unfinished_confirmations(tmp_path):
+    s = build(tmp_path, manual=False)
+    cid = s.confirmations.create(
+        kind=KIND_SHELL, def_type="manual", def_id="shell",
+        payload={"command": "sleep 99", "chat_id": 1, "unit": "assistantd-manual-old"},
+        channel="telegram", user_id=1, created_at=T0, expires_at=T0 + timedelta(minutes=5))
+    s.confirmations.claim(cid, APPROVED, now=T0)
+    s.confirmations.create(
+        kind=KIND_SHELL, def_type="manual", def_id="shell", payload={"command": "x", "chat_id": 1},
+        channel="telegram", user_id=1, created_at=T0, expires_at=T0 + timedelta(minutes=5))
+    assert stale_manual_units(s.confirmations) == ["assistantd-manual-old"]
+    with s.db.transaction():
+        recover_confirmations(confirmations=s.confirmations, audit=s.audit, outbox=s.outbox, now=T0)
+    assert stale_manual_units(s.confirmations) == []
 
 
 # --- results, secrets, recovery --------------------------------------------

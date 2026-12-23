@@ -138,6 +138,12 @@ async def _stop_unit(unit: str) -> None:
             await tool.wait()
 
 
+async def stop_units(units: Sequence[str]) -> None:
+    """Stop transient units left behind by a crashed daemon (startup recovery)."""
+    for unit in units:
+        await _stop_unit(unit)
+
+
 async def _terminate(proc: asyncio.subprocess.Process, pgid: int, unit: str | None) -> None:
     if unit is not None:
         await _stop_unit(unit)       # the unit lives in the user manager, not in our process group
