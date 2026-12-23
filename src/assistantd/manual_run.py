@@ -8,6 +8,7 @@ shell): a `/run` script goes through the sandbox properties of the script, a `/s
 
 import asyncio
 import os
+import secrets
 import shlex
 import signal
 import time
@@ -22,6 +23,9 @@ from .timeutil import parse_duration
 SYSTEMD_RUN = "systemd-run"
 SHELL = "/bin/sh"
 TIMEOUT_GRACE = 5.0
+DRAIN_GRACE = 1.0
+UNIT_PREFIX = "assistantd-manual-"
+STOP_TIMEOUT = 3.0
 MAX_RUN_ARGS = 32
 MAX_ARG_LENGTH = 4096
 KIND_SCRIPT = "manual_run"
@@ -53,6 +57,7 @@ class PreparedCommand:
     args: tuple[str, ...] = ()
     command: str | None = None
     description: str = ""           # точная команда для сообщения подтверждения
+    unit: str | None = None         # имя transient-юнита (--unit=...), чтобы остановить его при отмене
 
 
 def split_run_arguments(rest: str) -> tuple[str, tuple[str, ...]]:
@@ -90,8 +95,11 @@ def script_properties(script: ScriptConfig, timeout_seconds: int) -> list[str]:
 
 def systemd_run_argv(
     *, properties: Sequence[str], working_directory: Path | None, argv: Sequence[str],
+    unit: str | None = None,
 ) -> list[str]:
     command = [SYSTEMD_RUN, "--user", "--quiet", "--pipe", "--wait", "--collect"]
+    if unit is not None:
+        command.append(f"--unit={unit}")
     for prop in properties:
         command += ["-p", prop]
     if working_directory is not None:
@@ -101,35 +109,73 @@ def systemd_run_argv(
     return command
 
 
-def _kill_group(proc: asyncio.subprocess.Process) -> None:
+def _new_unit() -> str:
+    return f"{UNIT_PREFIX}{os.getpid()}-{secrets.token_hex(4)}"
+
+
+def _kill_group(pgid: int) -> None:
     try:
-        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        os.killpg(pgid, signal.SIGKILL)
     except OSError:
+        pass
+
+
+async def _stop_unit(unit: str) -> None:
+    """Stop the transient unit of this command: killing the systemd-run client is not enough."""
+    target = unit if unit.endswith(".service") else f"{unit}.service"
+    for args in (["systemctl", "--user", "kill", "--signal=SIGKILL", target],
+                 ["systemctl", "--user", "stop", target]):
         try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
+            tool = await asyncio.create_subprocess_exec(
+                *args, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL)
+        except OSError:
+            return
+        try:
+            await asyncio.wait_for(tool.wait(), timeout=STOP_TIMEOUT)
+        except TimeoutError:
+            tool.kill()
+            await tool.wait()
 
 
-async def _drain_tail(stream: asyncio.StreamReader, limit: int) -> tuple[str, bool]:
-    """Read the stream to the end keeping only the last `limit` bytes."""
-    buffer = bytearray()
-    truncated = False
-    while True:
-        chunk = await stream.read(4096)
-        if not chunk:
-            break
-        buffer.extend(chunk)
-        if len(buffer) > limit:
-            del buffer[: len(buffer) - limit]
-            truncated = True
-    return buffer.decode("utf-8", "replace"), truncated
+async def _terminate(proc: asyncio.subprocess.Process, pgid: int, unit: str | None) -> None:
+    if unit is not None:
+        await _stop_unit(unit)       # the unit lives in the user manager, not in our process group
+    _kill_group(pgid)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=STOP_TIMEOUT)
+    except TimeoutError:
+        pass
+
+
+class _TailReader:
+    """Reads one stream to the end keeping only the last `limit` bytes; readable after a cancel."""
+
+    def __init__(self, stream: asyncio.StreamReader, limit: int) -> None:
+        self._stream = stream
+        self._limit = limit
+        self._buffer = bytearray()
+        self.truncated = False
+
+    async def run(self) -> None:
+        while True:
+            chunk = await self._stream.read(4096)
+            if not chunk:
+                break
+            self._buffer.extend(chunk)
+            if len(self._buffer) > self._limit:
+                del self._buffer[: len(self._buffer) - self._limit]
+                self.truncated = True
+
+    def result(self) -> tuple[str, bool]:
+        return self._buffer.decode("utf-8", "replace"), self.truncated
 
 
 async def execute_command(
     argv: Sequence[str], *, timeout_seconds: int, max_output: int, grace_seconds: float = TIMEOUT_GRACE,
+    unit: str | None = None,
 ) -> ManualOutcome:
-    """Run one prepared command, bounded in time and output per stream."""
+    """Run one prepared command, bounded in time (the whole life) and output per stream."""
     started = time.monotonic()
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -138,31 +184,42 @@ async def execute_command(
     except OSError as exc:
         program = argv[0] if argv else "команду"
         return ManualOutcome(exit_code=None, error=f"не удалось запустить {program}: {exc.strerror or type(exc).__name__}")
-    out_task = asyncio.create_task(_drain_tail(proc.stdout, max_output))
-    err_task = asyncio.create_task(_drain_tail(proc.stderr, max_output))
+    pgid = proc.pid                 # start_new_session=True: the child leads its own process group
+    out_reader, err_reader = _TailReader(proc.stdout, max_output), _TailReader(proc.stderr, max_output)
+    out_task, err_task = asyncio.create_task(out_reader.run()), asyncio.create_task(err_reader.run())
     timed_out = False
     try:
         try:
             await asyncio.wait_for(proc.wait(), timeout=timeout_seconds + grace_seconds)
         except TimeoutError:
-            _kill_group(proc)
-            await proc.wait()
+            timed_out = True
+            await _terminate(proc, pgid, unit)
+        else:
+            _kill_group(pgid)       # the main process is over; its background children go with it
+        # a stray child may still hold a pipe, so the drain is bounded too
+        drain_timed_out = False
+        try:
+            await asyncio.wait_for(asyncio.gather(out_task, err_task), timeout=DRAIN_GRACE)
+        except TimeoutError:
+            drain_timed_out = True
+            for task in (out_task, err_task):
+                task.cancel()
+            await asyncio.gather(out_task, err_task, return_exceptions=True)
+        stdout, out_truncated = out_reader.result()
+        stderr, err_truncated = err_reader.result()
     except asyncio.CancelledError:
-        _kill_group(proc)
-        await asyncio.gather(proc.wait(), return_exceptions=True)
+        await _terminate(proc, pgid, unit)
         for task in (out_task, err_task):
             task.cancel()
         await asyncio.gather(out_task, err_task, return_exceptions=True)
         raise
-    stdout, out_truncated = await out_task
-    stderr, err_truncated = await err_task
     elapsed = time.monotonic() - started
-    if not timed_out and proc.returncode not in (0, None) and elapsed >= timeout_seconds:
+    if not timed_out and proc.returncode is not None and proc.returncode > 0 and elapsed >= timeout_seconds:
         # systemd-run returned after the whole RuntimeMaxSec: the unit was stopped by the timeout
         timed_out = True
     return ManualOutcome(
         exit_code=proc.returncode, stdout=stdout, stderr=stderr, timed_out=timed_out,
-        truncated=out_truncated or err_truncated,
+        truncated=out_truncated or err_truncated or drain_timed_out,
     )
 
 
@@ -230,14 +287,16 @@ class ManualRunner:
             return None, f"скрипт или job «{name}» не найден"
         path = (self._config_dir / script.path).resolve()
         timeout = int(parse_duration(script.timeout).total_seconds())
+        unit = _new_unit()
         argv = systemd_run_argv(
             properties=script_properties(script, timeout), working_directory=path.parent,
-            argv=[str(path), *args])
+            argv=[str(path), *args], unit=unit)
         description = (
             f"/run {shlex.join([name, *args])}\nфайл: {path}\nтаймаут: {timeout} с")
         prepared = PreparedCommand(
             kind=KIND_SCRIPT, target=name, argv=tuple(argv), timeout_seconds=timeout,
-            max_output=policy.defaults.step_max_output_bytes, args=tuple(args), description=description)
+            max_output=policy.defaults.step_max_output_bytes, args=tuple(args), description=description,
+            unit=unit)
         return prepared, None
 
     def shell_command(self, command: str) -> tuple[PreparedCommand | None, str | None]:
@@ -245,19 +304,20 @@ class ManualRunner:
         if manual is None or not manual.shell.enabled:
             return None, "/sh выключен в policy (telegram.manual.shell.enabled=false)"
         timeout = int(parse_duration(manual.shell.timeout).total_seconds())
+        unit = _new_unit()
         argv = systemd_run_argv(
             properties=shell_properties(timeout), working_directory=self._home,
-            argv=[SHELL, "-c", command])
+            argv=[SHELL, "-c", command], unit=unit)
         description = f"/sh {command}\nрабочий каталог: {self._home}\nтаймаут: {timeout} с"
         prepared = PreparedCommand(
             kind=KIND_SHELL, target="shell", argv=tuple(argv), timeout_seconds=timeout,
-            max_output=manual.shell.max_output, command=command, description=description)
+            max_output=manual.shell.max_output, command=command, description=description, unit=unit)
         return prepared, None
 
     async def run(self, prepared: PreparedCommand) -> ManualOutcome:
         try:
             return await self._execute(
                 list(prepared.argv), timeout_seconds=prepared.timeout_seconds,
-                max_output=prepared.max_output, grace_seconds=self._grace_seconds)
+                max_output=prepared.max_output, grace_seconds=self._grace_seconds, unit=prepared.unit)
         except Exception as exc:          # a bug must become an answer in the chat, not a lost update
             return ManualOutcome(exit_code=None, error=f"ошибка запуска: {type(exc).__name__}")

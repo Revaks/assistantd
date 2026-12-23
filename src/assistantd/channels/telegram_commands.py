@@ -123,27 +123,53 @@ def _audit_safe(value: str) -> str:
 
 
 def _confirmation_args(confirmation: Confirmation) -> dict[str, Any]:
-    """Аргументы подтверждения для аудита: команда/аргументы — с редакцией секретов."""
+    """Аргументы подтверждения для аудита: команда/аргументы/имя — с редакцией секретов."""
     if confirmation.kind == KIND_SHELL:
         return {"command": _audit_safe(str(confirmation.payload.get("command", "")))}
     raw_args = confirmation.payload.get("args", [])
     args = [_audit_safe(str(item)) for item in raw_args] if isinstance(raw_args, list) else []
-    return {"script": confirmation.def_id, "args": args}
+    return {"script": _audit_safe(confirmation.def_id), "args": args}
 
 
 def expire_overdue_confirmations(
     *, confirmations: ConfirmationRepo, audit: AuditLogger, now: datetime,
 ) -> int:
-    """pending → expired for every overdue row, with an audit row; joins the caller's transaction."""
+    """pending → expired for every overdue manual row, with an audit row; joins the caller's transaction."""
     expired = 0
     for confirmation in confirmations.overdue_pending(now=now):
         if confirmations.mark_expired(confirmation.id, now=now):
             audit.write(
                 actor="user", actor_id=str(confirmation.user_id), action=_action_for(confirmation.kind),
-                target=confirmation.def_id, args=_confirmation_args(confirmation), result="expired",
-                detail="expired")
+                target=_audit_safe(confirmation.def_id), args=_confirmation_args(confirmation),
+                result="expired", detail="expired")
             expired += 1
     return expired
+
+
+def interrupt_unfinished_confirmations(
+    *, confirmations: ConfirmationRepo, audit: AuditLogger, outbox: OutboxRepo, now: datetime,
+) -> int:
+    """Approved rows with `resolved_at IS NULL` become expired (interrupted) with audit and a message.
+
+    Called on startup and when a handler is shut down (daemon stop or a Telegram restart on reload):
+    the command is never run again (fail-safe).
+    """
+    interrupted = 0
+    for confirmation in confirmations.unfinished_approved():
+        if confirmations.mark_interrupted(confirmation.id, now=now):
+            audit.write(
+                actor="user", actor_id=str(confirmation.user_id), action=_action_for(confirmation.kind),
+                target=_audit_safe(confirmation.def_id), args=_confirmation_args(confirmation),
+                result="expired", detail="interrupted")
+            chat_id = confirmation.payload.get("chat_id")
+            if isinstance(chat_id, int):
+                outbox.enqueue(
+                    channel=CHANNEL, payload={
+                        "text": f"⌛ Подтверждение #{confirmation.id} ({_audit_safe(confirmation.def_id)}): "
+                                "исполнение прервано рестартом, результат неизвестен.",
+                        "chat_id": chat_id}, now=now)
+            interrupted += 1
+    return interrupted
 
 
 def recover_confirmations(
@@ -156,21 +182,8 @@ def recover_confirmations(
     command is never run again (fail-safe, exactly-once).
     """
     expired = expire_overdue_confirmations(confirmations=confirmations, audit=audit, now=now)
-    interrupted = 0
-    for confirmation in confirmations.unfinished_approved():
-        if confirmations.mark_interrupted(confirmation.id, now=now):
-            audit.write(
-                actor="user", actor_id=str(confirmation.user_id), action=_action_for(confirmation.kind),
-                target=confirmation.def_id, args=_confirmation_args(confirmation), result="expired",
-                detail="interrupted")
-            chat_id = confirmation.payload.get("chat_id")
-            if isinstance(chat_id, int):
-                outbox.enqueue(
-                    channel=CHANNEL, payload={
-                        "text": f"⌛ Подтверждение #{confirmation.id} ({confirmation.def_id}): "
-                                "исполнение прервано рестартом, результат неизвестен.",
-                        "chat_id": chat_id}, now=now)
-            interrupted += 1
+    interrupted = interrupt_unfinished_confirmations(
+        confirmations=confirmations, audit=audit, outbox=outbox, now=now)
     return {"expired": expired, "interrupted": interrupted}
 
 
@@ -257,13 +270,24 @@ class TelegramCommandHandler:
             self._tasks.difference_update(tasks)
 
     async def shutdown(self) -> None:
-        """Cut off the manual commands that are still running (the daemon is stopping)."""
+        """Cut off the manual commands that are still running (the daemon is stopping or restarting).
+
+        Their confirmations would otherwise stay `approved` with NULL `resolved_at` forever: they are
+        marked interrupted (expired) with an audit row and a message, the same as startup recovery.
+        """
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.difference_update(tasks)
+        if self._manual_ready():
+            with self._db.transaction():
+                interrupted = interrupt_unfinished_confirmations(
+                    confirmations=self._confirmations, audit=self._audit, outbox=self._outbox,
+                    now=self._now())
+            if interrupted:
+                self._on_outbox()
 
     def _spawn(self, post: Callable[[], Awaitable[None]]) -> None:
         task = asyncio.create_task(post())
@@ -346,8 +370,10 @@ class TelegramCommandHandler:
         args: dict[str, Any] | None = None,
     ) -> None:
         if self._audit is not None:
-            self._audit.write(actor="user", actor_id=str(user_id), action=action, target=target,
-                              args=args or {}, result=result, detail=detail)
+            self._audit.write(
+                actor="user", actor_id=str(user_id), action=action, target=_audit_safe(target),
+                args=args or {}, result=result,
+                detail=None if detail is None else _audit_safe(detail))
 
     def _manual_run(self, rest: str, now: datetime, user_id: int, chat_id: int) -> _Reaction:
         if not self._manual_ready():
@@ -356,9 +382,9 @@ class TelegramCommandHandler:
             name, args = split_run_arguments(rest)
         except ValueError as exc:
             self._audit_manual("manual.run_script", user_id, "run", "error", detail=str(exc),
-                               args={"text": rest[:200]})
+                               args={"text": _audit_safe(rest[:200])})
             return _Reaction(f"Ошибка: {exc}.", False)
-        audit_args = {"script": name, "args": [_audit_safe(arg) for arg in args]}
+        audit_args = {"script": _audit_safe(name), "args": [_audit_safe(arg) for arg in args]}
         if self._manual.dry_run():
             self._audit_manual("manual.run_script", user_id, name, "denied", detail="dry_run", args=audit_args)
             return _Reaction("Ошибка: включён dry_run — ручные команды не исполняются.", False)

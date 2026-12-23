@@ -148,3 +148,16 @@ def test_count_pending_for_user_and_prune_resolved(tmp_path):
     assert repo.get(d) is not None
     assert repo.prune_resolved(before=old) == 2   # a (denied) and d (approved, resolved)
     assert repo.get(b) is not None and repo.get(c) is not None and repo.get(d) is None
+
+
+def test_manual_queries_ignore_other_confirmation_kinds(tmp_path):
+    repo, _ = built(tmp_path)
+    make(repo, kind="confirm", def_id="r1", expires_at=PAST)
+    rule_approved = make(repo, kind="confirm", def_id="r1", expires_at=FUTURE)
+    repo.claim(rule_approved, APPROVED, now=T0)
+    manual_pending = make(repo, kind="manual_run", expires_at=PAST)
+    manual_approved = make(repo, kind="manual_run")
+    repo.claim(manual_approved, APPROVED, now=T0)
+    assert [row.id for row in repo.overdue_pending(now=T0)] == [manual_pending]
+    assert [row.id for row in repo.unfinished_approved()] == [manual_approved]
+    assert repo.count_pending_for_user(1) == 1

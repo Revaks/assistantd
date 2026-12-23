@@ -51,8 +51,9 @@ class Executor:
         self.started = asyncio.Event()
         self.cancelled = False
 
-    async def __call__(self, argv, *, timeout_seconds, max_output, grace_seconds):
-        self.calls.append({"argv": list(argv), "timeout": timeout_seconds, "max_output": max_output})
+    async def __call__(self, argv, *, timeout_seconds, max_output, grace_seconds, unit=None):
+        self.calls.append({"argv": list(argv), "timeout": timeout_seconds, "max_output": max_output,
+                           "unit": unit})
         self.started.set()
         if self.gate is not None:
             try:
@@ -170,6 +171,7 @@ async def test_approve_runs_the_prepared_command_and_posts_the_result(tmp_path):
                  "ReadWritePaths=/tmp", "MemoryMax=256M", "CPUQuota=50%"):
         assert prop in argv
     assert (call["timeout"], call["max_output"]) == (30, 65536)
+    assert call["unit"].startswith("assistantd-manual-") and f"--unit={call['unit']}" in argv
     row = s.confirmations.get(1)
     assert (row.status, row.resolved_at) == (APPROVED, T0)
     messages = texts(s)
@@ -506,7 +508,7 @@ async def test_execution_start_revalidation_of_the_allowed_list(tmp_path):
     assert audit_rows(s)[-1] == ("user", "1", "manual.run_script", "backup", "denied", "not_allowed")
 
 
-async def test_shutdown_cancels_a_running_command_and_leaves_the_confirmation_unfinished(tmp_path):
+async def test_shutdown_cancels_running_commands_and_interrupts_their_confirmations(tmp_path):
     s = build(tmp_path, confirm=False)
     s.executor.gate = asyncio.Event()
     assert await send(s, 1, "/run backup") is True
@@ -515,7 +517,7 @@ async def test_shutdown_cancels_a_running_command_and_leaves_the_confirmation_un
     assert s.executor.cancelled is True
     assert s.handler._tasks == set()
     await asyncio.wait_for(s.handler.wait_background(), 1.0)
-    assert texts(s) == ["⏳ Запускаю…"]
+    assert texts(s) == ["⏳ Запускаю…"]                         # немедленный запуск строки подтверждения не имеет
     assert [r[4] for r in audit_rows(s)] == ["requested"]
 
     s2 = build(tmp_path / "confirm")
@@ -524,9 +526,11 @@ async def test_shutdown_cancels_a_running_command_and_leaves_the_confirmation_un
     assert await send(s2, 3, callback_data="manual:approve:1") is True
     await asyncio.wait_for(s2.executor.started.wait(), 2.0)
     await s2.handler.shutdown()
-    row = s2.confirmations.get(1)
-    assert (row.status, row.resolved_at) == (APPROVED, None)   # остаётся незавершённым: рестарт пометит interrupted
     assert s2.executor.cancelled is True
+    row = s2.confirmations.get(1)
+    assert (row.status, row.resolved_at) == (EXPIRED, T0)       # остановка не оставляет approved навсегда
+    assert audit_rows(s2)[-1] == ("user", "1", "manual.run_script", "backup", "expired", "interrupted")
+    assert "исполнение прервано рестартом, результат неизвестен" in texts(s2)[-1]
 
 
 # --- results, secrets, recovery --------------------------------------------
@@ -624,3 +628,37 @@ async def test_handler_without_manual_wiring_answers_no_manual(tmp_path):
     assert texts(s)[-1] == NO_MANUAL
     assert audit_rows(s) == []
     assert s.confirmations.get(1) is None
+
+
+async def test_parse_error_and_unknown_name_do_not_leak_secrets_into_audit(tmp_path):
+    s = build(tmp_path)
+    secret = "S" * 40
+    assert await send(s, 1, f"/run 'Bearer {secret}") is True       # незакрытая кавычка, в тексте Bearer-токен
+    assert await send(s, 2, f"/run {secret}") is True              # неизвестное имя = секретоподобная строка
+    dump = json.dumps([tuple(row) for row in s.db.conn.execute(
+        "SELECT target, args_redacted_json, detail FROM audit_log ORDER BY id").fetchall()])
+    assert secret not in dump
+    rows = s.db.conn.execute("SELECT target, args_redacted_json, detail FROM audit_log ORDER BY id").fetchall()
+    assert "***" in rows[0][1] and rows[0][2] is not None and "***" not in (rows[0][2] or "")
+    assert rows[1][0] == "***" and secret not in rows[1][1] and "***" in rows[1][1]
+    assert secret in texts(s)[-1]                                   # ответ пользователю — только ему в чат
+    assert s.confirmations.count_pending_for_user(1) == 0
+    assert s.executor.calls == []
+
+
+def test_recovery_and_expiry_ignore_non_manual_confirmations(tmp_path):
+    s = build(tmp_path, manual=False)
+    overdue_rule = s.confirmations.create(
+        kind="confirm", def_type="rule", def_id="r1", payload={}, channel="telegram", user_id=1,
+        created_at=T0 - timedelta(minutes=5), expires_at=T0 - timedelta(seconds=1))
+    approved_rule = s.confirmations.create(
+        kind="confirm", def_type="rule", def_id="r1", payload={}, channel="telegram", user_id=1,
+        created_at=T0, expires_at=T0 + timedelta(minutes=5))
+    s.confirmations.claim(approved_rule, APPROVED, now=T0)
+    with s.db.transaction():
+        result = recover_confirmations(confirmations=s.confirmations, audit=s.audit, outbox=s.outbox, now=T0)
+    assert result == {"expired": 0, "interrupted": 0}
+    assert s.confirmations.get(overdue_rule).status == PENDING
+    assert (s.confirmations.get(approved_rule).status, s.confirmations.get(approved_rule).resolved_at) == (APPROVED, None)
+    assert audit_rows(s) == []
+    assert s.outbox.count_pending() == 0

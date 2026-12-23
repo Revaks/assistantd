@@ -601,21 +601,31 @@ class Daemon:
         old, old_handler, self._telegram, self._telegram_handler = self._telegram, self._telegram_handler, None, None
         self._transports.pop("telegram", None)
         self._transports.update(self._injected)
+        made = False
+        if self._telegram_enabled:
+            try:
+                self._make_telegram()                    # the new transport is in place before the old handler's shutdown
+                self._transports.update(self._injected)
+                made = True
+            except Exception as exc:
+                log.exception("assistantd: the Telegram channel could not be created")
+                self._alert(f"assistantd: канал Telegram не запущен ({type(exc).__name__})", severity="critical")
+        if old_handler is not None:
+            try:
+                await old_handler.shutdown()             # interrupted commands are queued to the new transport (if any)
+            except Exception:
+                log.exception("assistantd: the Telegram handler did not stop cleanly")
         if old is not None:
             try:
                 await old.stop()
             except Exception:
                 log.exception("assistantd: the Telegram channel did not stop cleanly")
-        if old_handler is not None:
-            try:
-                await old_handler.shutdown()
-            except Exception:
-                log.exception("assistantd: the Telegram handler did not stop cleanly")
-        if not self._telegram_enabled:
+        if not made:
+            self._telegram, self._telegram_handler = None, None
+            self._transports.pop("telegram", None)
+            self._transports.update(self._injected)
             return
         try:
-            self._make_telegram()
-            self._transports.update(self._injected)
             await self._telegram.start()
         except Exception as exc:
             log.exception("assistantd: the Telegram channel could not be started")

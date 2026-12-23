@@ -19,6 +19,9 @@ APPROVED = "approved"
 DENIED = "denied"
 EXPIRED = "expired"
 
+MANUAL_KINDS = ("manual_run", "manual_job", "manual_shell")
+_MANUAL_KINDS_SQL = "('manual_run', 'manual_job', 'manual_shell')"   # только ручные виды; правила хранятся в этой же таблице
+
 
 @dataclass(frozen=True)
 class Confirmation:
@@ -132,7 +135,7 @@ class ConfirmationRepo:
     def overdue_pending(self, *, now: datetime) -> list[Confirmation]:
         rows = self._db.conn.execute(
             "SELECT * FROM pending_confirmations WHERE status = 'pending' AND expires_at <= ? "
-            "ORDER BY id",
+            f"AND kind IN {_MANUAL_KINDS_SQL} ORDER BY id",
             (format_utc(now),),
         ).fetchall()
         return [_confirmation(row) for row in rows]
@@ -140,13 +143,14 @@ class ConfirmationRepo:
     def unfinished_approved(self) -> list[Confirmation]:
         rows = self._db.conn.execute(
             "SELECT * FROM pending_confirmations WHERE status = 'approved' AND resolved_at IS NULL "
-            "ORDER BY id",
+            f"AND kind IN {_MANUAL_KINDS_SQL} ORDER BY id",
         ).fetchall()
         return [_confirmation(row) for row in rows]
 
     def count_pending_for_user(self, user_id: int) -> int:
         row = self._db.conn.execute(
-            "SELECT COUNT(*) FROM pending_confirmations WHERE status = 'pending' AND user_id = ?",
+            "SELECT COUNT(*) FROM pending_confirmations WHERE status = 'pending' AND user_id = ? "
+            f"AND kind IN {_MANUAL_KINDS_SQL}",
             (user_id,),
         ).fetchone()
         return row[0]

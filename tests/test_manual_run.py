@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from assistantd import manual_run
 from assistantd.config.models import PolicyConfig
 from assistantd.manual_run import (
     KIND_SCRIPT,
@@ -80,13 +81,17 @@ def test_script_properties_add_the_script_sandbox():
 
 def test_systemd_run_argv_puts_user_arguments_after_the_double_dash():
     argv = systemd_run_argv(properties=["NoNewPrivileges=yes"], working_directory=Path("/tmp"),
-                            argv=["/bin/sh", "-c", "--user; rm -rf /"])
-    assert argv[:6] == ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "--collect"]
-    assert argv[6:8] == ["-p", "NoNewPrivileges=yes"]
-    assert argv[8] == "--working-directory=/tmp"
+                            argv=["/bin/sh", "-c", "--user; rm -rf /"], unit="assistantd-manual-x")
+    assert argv[:7] == ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "--collect",
+                        "--unit=assistantd-manual-x"]
+    assert argv[7:9] == ["-p", "NoNewPrivileges=yes"]
+    assert argv[9] == "--working-directory=/tmp"
     separator = argv.index("--")
-    assert separator == 9
+    assert separator == 10
     assert argv[separator + 1:] == ["/bin/sh", "-c", "--user; rm -rf /"]   # не опции systemd-run
+    plain = systemd_run_argv(properties=[], working_directory=None, argv=["/bin/true"])
+    assert plain[:6] == ["systemd-run", "--user", "--quiet", "--pipe", "--wait", "--collect"]
+    assert "--unit=assistantd-manual-x" not in plain
 
 
 def test_script_command_builds_the_sandboxed_command(tmp_path):
@@ -102,6 +107,7 @@ def test_script_command_builds_the_sandboxed_command(tmp_path):
     assert "/run backup --fast 'two words'" in prepared.description
     assert str((tmp_path / SCRIPT).resolve()) in prepared.description
     assert "таймаут: 30 с" in prepared.description
+    assert prepared.unit.startswith("assistantd-manual-") and f"--unit={prepared.unit}" in argv
 
 
 def test_durations_are_normalized_to_seconds(tmp_path):
@@ -134,6 +140,9 @@ def test_shell_command_is_disabled_by_default_and_enabled_by_policy(tmp_path):
     assert prepared.description.startswith("/sh echo -n hi")
     assert f"рабочий каталог: {tmp_path / 'home'}" in prepared.description
     assert "таймаут: 45 с" in prepared.description
+    assert prepared.unit.startswith("assistantd-manual-") and f"--unit={prepared.unit}" in argv
+    other, _ = runner(tmp_path, policy(shell_enabled=True)).shell_command("true")
+    assert other.unit != prepared.unit
 
 
 def test_unknown_script_name_is_an_error(tmp_path):
@@ -189,6 +198,53 @@ async def test_execute_command_reports_a_missing_program():
     outcome = await execute_command(["/nonexistent/assistantd-tool"], timeout_seconds=5, max_output=1024)
     assert outcome.exit_code is None and "не удалось запустить" in outcome.error
     assert outcome.ok is False
+
+
+async def test_execute_command_bounds_the_drain_of_a_background_child():
+    # setsid puts the child into another session: killing the shell's process group does not reach it,
+    # so the pipe stays open and only the bounded drain lets the command finish
+    started = time.monotonic()
+    outcome = await execute_command(["/bin/sh", "-c", "setsid sleep 3 & sleep 0.2; echo hi"],
+                                    timeout_seconds=1, max_output=1024, grace_seconds=0.1)
+    assert time.monotonic() - started < 2.2
+    assert outcome.exit_code == 0 and outcome.timed_out is False
+    assert outcome.stdout == "hi\n" and outcome.truncated is True
+
+
+async def test_execute_command_kills_a_plain_background_child_right_away():
+    started = time.monotonic()
+    outcome = await execute_command(["/bin/sh", "-c", "(sleep 5) & echo hi"], timeout_seconds=1,
+                                    max_output=1024, grace_seconds=0.1)
+    assert time.monotonic() - started < 0.8
+    assert outcome.exit_code == 0 and outcome.stdout == "hi\n" and outcome.truncated is False
+
+
+async def test_timeout_keeps_the_output_printed_before_it():
+    outcome = await execute_command(["/bin/sh", "-c", "echo before; sleep 10"], timeout_seconds=1,
+                                    max_output=1024, grace_seconds=0.1)
+    assert outcome.timed_out is True and outcome.ok is False
+    assert "before" in outcome.stdout
+
+
+async def test_timeout_and_cancel_stop_the_named_unit(monkeypatch):
+    stopped = []
+
+    async def fake_stop(unit):
+        stopped.append(unit)
+
+    monkeypatch.setattr(manual_run, "_stop_unit", fake_stop)
+    outcome = await execute_command(["/bin/sh", "-c", "sleep 5"], timeout_seconds=1, max_output=1024,
+                                    grace_seconds=0.1, unit="assistantd-manual-timeout")
+    assert outcome.timed_out is True and stopped == ["assistantd-manual-timeout"]
+
+    stopped.clear()
+    task = asyncio.create_task(execute_command(["/bin/sh", "-c", "sleep 5"], timeout_seconds=30,
+                                               max_output=1024, unit="assistantd-manual-cancel"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stopped == ["assistantd-manual-cancel"]
 
 
 async def test_execute_command_cancellation_kills_the_child():
