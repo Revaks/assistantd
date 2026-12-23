@@ -1,0 +1,14 @@
+[Unit]
+Description=assistantd local assistant
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+ExecStart=%h/.local/bin/assistantd run
+Restart=always
+RestartSec=5
+WatchdogSec=60
+
+[Install]
+WantedBy=default.target

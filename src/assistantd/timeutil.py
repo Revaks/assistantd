@@ -75,7 +75,3 @@ def _text(value: str) -> str:
         raise ValueError("expected a string")
     return value
 
-
-# Names used by the pre-plan reminder slice (legacy_store.py, daemon.py); they go with it.
-stamp = format_utc
-duration = parse_duration

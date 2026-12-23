@@ -20,8 +20,7 @@ dev = [
 ]
 
 [project.scripts]
-# `assistantd` moves to "assistantd.__main__:main" when __main__.py exists (plan Task 14).
-assistantd = "assistantd.daemon:main"
+assistantd = "assistantd.__main__:main"
 assistant = "assistantd.cli:main"
 
 [tool.setuptools.packages.find]
