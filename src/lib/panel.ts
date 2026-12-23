@@ -6,6 +6,8 @@ import type { AuditRow, OutboxRow, Reminder } from "@/core/types";
 export interface StatusSnapshot {
   version: string;
   mode: "embedded" | "daemon";
+  /** Явный транспорт daemon-режима (http/socket), даже если ASSISTANTD_RPC_URL некорректен. */
+  daemon_transport?: "http" | "socket" | null;
   worker: string;
   lease_held: boolean;
   started_at: string;

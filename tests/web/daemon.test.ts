@@ -257,6 +257,7 @@ describe("daemon mode over HTTP JSON-RPC", () => {
     expect(status).toMatchObject({
       version: "0.1.0",
       mode: "daemon",
+      daemon_transport: "http",
       worker: "python-daemon",
       lease_held: true,
       uptime_seconds: 120,
@@ -373,7 +374,9 @@ describe("daemon mode over HTTP JSON-RPC", () => {
       const engine = await getEngine();
       expect(engine.mode).toBe("daemon");
       expect(engine.daemonEndpoint()?.url).toBeNull();
+      expect(engine.daemonEndpoint()?.transport).toBe("http");
       const status = await engine.status();
+      expect(status.daemon_transport).toBe("http");
       expect(status.rpc).toMatchObject({ url: null, token_configured: true, error: expect.stringContaining("ASSISTANTD_RPC_URL") });
       const doctor = await engine.doctor();
       const check = doctor.find((c) => c.name === "http_jsonrpc");
@@ -487,6 +490,12 @@ describe("daemon mode over HTTP JSON-RPC", () => {
     const emptyBatch = single((await panelCall("x", {}, { raw: "[]" })).body);
     expect(emptyBatch.error?.code).toBe(RPC_CODES.INVALID_REQUEST);
     expect(emptyBatch.error?.message).toContain("пакетный вызов");
+    expect(daemon.calls).toHaveLength(0);
+
+    // порядок важен: без web-токена даже плохой batch получает 401, а не -32600
+    const unauthBatch = await panelCall("x", {}, { webToken: null, raw: "[]" });
+    expect(unauthBatch.status).toBe(401);
+    expect(single(unauthBatch.body).error?.code).toBe(RPC_CODES.POLICY_DENIED);
     expect(daemon.calls).toHaveLength(0);
 
     const notification = await dispatchRpc(
@@ -644,15 +653,19 @@ describe("legacy Unix-socket fallback", () => {
           const req = JSON.parse(line) as { id: unknown; method: string; params?: Params };
           const params = req.params ?? {};
           calls.push({ method: req.method, params });
-          const result =
-            req.method === "reminders.list"
-              ? PYTHON_REMINDERS
-              : req.method === "doctor"
-                ? { checks: [{ name: "config", ok: true, detail: "hash=abc123" }] }
-                : req.method === "system.status"
-                  ? PYTHON_STATUS
-                  : { status: req.method };
-          sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
+          if (req.method === "reminders.done") {
+            sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, error: { code: -32002, message: "уже выполнено" } })}\n`);
+          } else {
+            const result =
+              req.method === "reminders.list"
+                ? PYTHON_REMINDERS
+                : req.method === "doctor"
+                  ? { checks: [{ name: "config", ok: true, detail: "hash=abc123" }] }
+                  : req.method === "system.status"
+                    ? PYTHON_STATUS
+                    : { status: req.method };
+            sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
+          }
           index = buffer.indexOf("\n");
         }
       });
@@ -661,6 +674,8 @@ describe("legacy Unix-socket fallback", () => {
     vi.stubEnv("ASSISTANTD_RPC_URL", "");
     vi.stubEnv("ASSISTANTD_SOCKET", socketPath);
     vi.stubEnv("ASSISTANTD_WEB_TOKEN", WEB_TOKEN);
+    // ASSISTANTD_RPC_TOKEN в socket-режиме не используется: даже невалидные символы не должны ломать статус
+    vi.stubEnv("ASSISTANTD_RPC_TOKEN", "abc\r\nX-Bad: 1");
   });
 
   afterEach(async () => {
@@ -692,10 +707,21 @@ describe("legacy Unix-socket fallback", () => {
     expect(status.mode).toBe("daemon");
     expect(status.worker).toBe("python-daemon");
     expect(status.socket).toMatchObject({ path: socketPath, reachable: true });
-    expect(status.rpc).toMatchObject({ url: null, reachable: null, token_configured: false });
+    expect(status.rpc).toMatchObject({ url: null, reachable: null, token_configured: false, error: null });
+    expect(status.daemon_transport).toBe("socket");
     expect(calls).toHaveLength(1);
+
+    // невалидный ASSISTANTD_RPC_TOKEN не относится к socket-транспорту и не всплывает в local doctor
+    const localDoctor = await engine.doctor();
+    const socketCheck = localDoctor.find((c) => c.name === "unix_socket");
+    expect(socketCheck?.ok).toBe(true);
+    expect(socketCheck?.detail).not.toContain("ASSISTANTD_RPC_TOKEN");
 
     const doctor = single((await panelCall("doctor")).body);
     expect(doctor.result).toEqual([{ name: "config", ok: true, detail: "hash=abc123" }]);
+
+    // ошибки Python через сокет получают ту же подпись, что и через HTTP
+    const invalidState = single((await panelCall("reminders.done", { id: 1 })).body);
+    expect(invalidState.error).toEqual({ code: -32002, message: "уже выполнено", data: { label: "INVALID_STATE" } });
   });
 });

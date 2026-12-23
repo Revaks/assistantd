@@ -36,16 +36,6 @@ export async function dispatchRpc(
       },
     };
   }
-  if (Array.isArray(parsed) && (parsed.length === 0 || parsed.length > 32)) {
-    return {
-      status: 200,
-      body: {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: RPC_CODES.INVALID_REQUEST, message: "пакетный вызов должен содержать от 1 до 32 запросов" },
-      },
-    };
-  }
   const list = Array.isArray(parsed) ? parsed : [parsed];
 
   if (engine.mode === "daemon") {
@@ -69,6 +59,16 @@ export async function dispatchRpc(
           list,
           new RpcError(RPC_CODES.POLICY_DENIED, "токен веб-панели не настроен или не принят"),
         ),
+      };
+    }
+    if (Array.isArray(parsed) && (parsed.length === 0 || parsed.length > 32)) {
+      return {
+        status: 200,
+        body: {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: RPC_CODES.INVALID_REQUEST, message: "пакетный вызов должен содержать от 1 до 32 запросов" },
+        },
       };
     }
     const responses: JsonRpcResponse[] = [];

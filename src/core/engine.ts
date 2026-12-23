@@ -127,11 +127,12 @@ export class Engine {
           "ASSISTANTD_RPC_URL должен быть http(s)-URL демона без credentials и query, например http://127.0.0.1:8787",
         );
       }
-    }
-    if (rawRpcToken) {
-      // Значение уходит в HTTP-заголовок: только печатный ASCII без пробелов и управляющих символов.
-      if (/^[\x21-\x7e]+$/.test(rawRpcToken)) this.rpcToken = rawRpcToken;
-      else errors.push("ASSISTANTD_RPC_TOKEN содержит недопустимые символы (нужен печатный ASCII без пробелов)");
+      if (rawRpcToken) {
+        // Значение уходит в HTTP-заголовок: только печатный ASCII без пробелов и управляющих символов.
+        // В socket/embedded-режиме ASSISTANTD_RPC_TOKEN не используется и не проверяется.
+        if (/^[\x21-\x7e]+$/.test(rawRpcToken)) this.rpcToken = rawRpcToken;
+        else errors.push("ASSISTANTD_RPC_TOKEN содержит недопустимые символы (нужен печатный ASCII без пробелов)");
+      }
     }
     this.rpcConfigError = errors.length ? errors.join("; ") : null;
     // HTTP JSON-RPC приоритетнее legacy-сокета: если задан ASSISTANTD_RPC_URL, сокет не используется.
@@ -501,6 +502,7 @@ export class Engine {
     return {
       version: VERSION,
       mode: this.mode,
+      daemon_transport: this.mode === "daemon" ? this.daemonTransport : null,
       worker: this.workerId,
       lease_held: this.leaseHeld,
       started_at: formatUtc(this.startedAt),

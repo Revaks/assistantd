@@ -12,6 +12,7 @@ function fallbackStatus(note: string): StatusSnapshot {
   return {
     version: "0.1.0",
     mode: "embedded",
+    daemon_transport: null,
     worker: "—",
     lease_held: false,
     started_at: new Date().toISOString(),

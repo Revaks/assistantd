@@ -326,6 +326,7 @@ export function adaptDaemonStatus(
   return {
     version: String(s.version ?? "0.1.0"),
     mode: "daemon",
+    daemon_transport: endpoint.transport,
     worker: "python-daemon",
     // Состоянием владеет один Python-демон; lease стенда в этом режиме не участвует.
     lease_held: true,

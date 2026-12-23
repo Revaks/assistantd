@@ -87,7 +87,7 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
 
   const webTokenRef = useRef<string | null>(null);
   const daemonRef = useRef(false);
-  const hadToken = useRef(false);
+  const tokenGeneration = useRef(0);
   const refreshInFlight = useRef(false);
   const refreshQueued = useRef(false);
   const toastId = useRef(0);
@@ -131,9 +131,11 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
     try {
       const token = webTokenRef.current;
       const daemon = daemonRef.current;
+      const generation = tokenGeneration.current;
       // статус в daemon-режиме отдаётся только с проверенным web-токеном (GET проверяет его так же)
       const headers: Record<string, string> = token ? { "x-assistantd-token": token } : {};
-      const authed = !daemon || Boolean(token);
+      // короткий токен заведомо не примет verifyWebToken — не шлём RPC
+      const authed = !daemon || (token !== null && token.length >= 32);
       const [statusData, rem, out, aud] = await Promise.all([
         fetch("/api/control", { credentials: "same-origin", headers })
           .then((r) => (r.ok ? (r.json() as Promise<StatusSnapshot>) : null))
@@ -149,7 +151,16 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
           ? rpcCall<AuditRow[]>("audit.list", { limit: 80 }, token).catch(() => null)
           : Promise.resolve(null),
       ]);
-      if (statusData) setStatus(statusData);
+      // пока шли запросы, токен мог смениться/очиститься — поздний ответ не должен вернуть старые данные
+      if (tokenGeneration.current !== generation) return;
+      if (statusData) {
+        setStatus(statusData);
+        if (statusData.worker === "locked") {
+          setReminders([]);
+          setOutbox([]);
+          setAudit([]);
+        }
+      }
       if (rem) setReminders(rem);
       if (out) setOutbox(out);
       if (aud) setAudit(aud);
@@ -167,19 +178,16 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
   }, [loadSnapshot]);
 
   // В режиме демона вызовы панели требуют ASSISTANTD_WEB_TOKEN: как только его ввели
-  // (целиком, а не по символам при наборе — debounce), подтягиваем данные; при очистке — стираем их.
+  // (целиком, а не по символам при наборе — debounce), подтягиваем данные. Любая смена
+  // токена (новый, короткий, очистка) стирает прежние списки, чтобы чужие данные не висели.
   useEffect(() => {
-    if (!webToken) {
-      if (hadToken.current && daemonRef.current) {
-        setReminders([]);
-        setOutbox([]);
-        setAudit([]);
-      }
-      hadToken.current = false;
-      return;
+    tokenGeneration.current += 1;
+    if (daemonRef.current) {
+      setReminders([]);
+      setOutbox([]);
+      setAudit([]);
     }
-    hadToken.current = true;
-    if (webToken.length < 32) return;
+    if (!webToken || webToken.length < 32) return;
     const t = setTimeout(() => void loadSnapshotRef.current(), 400);
     return () => clearTimeout(t);
   }, [webToken]);
@@ -423,7 +431,7 @@ function Header({ tab, setTab }: { tab: TabId; setTab: (t: TabId) => void }) {
   const { status, queueSize, sseConnected, now, notificationsEnabled, requestNotifications } = usePanel();
   const tickAge = status?.scheduler.tick_age_seconds ?? null;
   const daemon = status?.mode === "daemon";
-  const daemonHttp = daemon && Boolean(status?.rpc?.url);
+  const daemonHttp = daemon && status?.daemon_transport === "http";
   const daemonReachable = daemonHttp ? Boolean(status?.rpc?.reachable) : Boolean(status?.socket.reachable);
   const alive = daemon ? daemonReachable : tickAge !== null && tickAge <= 5;
   return (

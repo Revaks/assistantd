@@ -13,7 +13,8 @@ export function ConfigView() {
   const [draftError, setDraftError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const daemon = status?.mode === "daemon";
-  const daemonHttp = daemon && Boolean(status?.rpc?.url);
+  const daemonHttp = daemon && status?.daemon_transport === "http";
+  const locked = daemon && status?.worker === "locked";
   const rpcReachable = status?.rpc?.reachable ?? null;
 
   useEffect(() => {
@@ -72,10 +73,14 @@ export function ConfigView() {
   return (
     <>
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <Stat label="hash" value={<Mono>{status?.config.hash ?? "—"}</Mono>} hint="sha256(policy) первых 16" tone="info" />
-        <Stat label="состояние" value={status?.config.error ? "ошибка" : "ок"} tone={status?.config.error ? "bad" : "ok"} hint={status?.config.error ?? "last-known-good активен"} />
-        <Stat label="каналы" value={(status?.channels.enabled ?? []).join(" + ") || "нет"} hint="desktop / telegram" tone={(status?.channels.enabled.length ?? 0) > 0 ? "ok" : "warn"} />
-        <Stat label="лимит текста" value={status?.channels.effective_text_limit ?? 4096} hint="политика reminders.text_limit" />
+        <Stat label="hash" value={<Mono>{locked ? "—" : status?.config.hash || "—"}</Mono>} hint="sha256(policy) первых 16" tone="info" />
+        {locked ? (
+          <Stat label="состояние" value="закрыто" tone="warn" hint="введите ASSISTANTD_WEB_TOKEN в карточке «Режим демона»" />
+        ) : (
+          <Stat label="состояние" value={status?.config.error ? "ошибка" : "ок"} tone={status?.config.error ? "bad" : "ok"} hint={status?.config.error ?? "last-known-good активен"} />
+        )}
+        <Stat label="каналы" value={locked ? "—" : (status?.channels.enabled ?? []).join(" + ") || "нет"} hint="desktop / telegram" tone={locked ? "muted" : (status?.channels.enabled.length ?? 0) > 0 ? "ok" : "warn"} />
+        <Stat label="лимит текста" value={locked ? "—" : (status?.channels.effective_text_limit ?? 4096)} hint="политика reminders.text_limit" />
       </div>
 
       {daemon ? (
@@ -89,6 +94,11 @@ export function ConfigView() {
           }
         >
           <div className="space-y-2 text-[13px] text-mist-300">
+            {locked && (
+              <p className="rounded-lg border border-warn-400/30 bg-warn-400/10 px-3 py-2 text-[12px] text-warn-400">
+                Состояние демона закрыто: введите ASSISTANTD_WEB_TOKEN (не короче 32 символов) в карточке «Режим демона».
+              </p>
+            )}
             <p>
               hash: <Mono>{status?.config.hash || "—"}</Mono>
             </p>
@@ -177,6 +187,7 @@ export function ConfigView() {
             )}
             <Mono className="text-mist-500">{daemonHttp ? (status?.rpc?.url ?? "—") : (status?.socket.path ?? "—")}</Mono>
           </div>
+          {status?.rpc?.error && <p className="text-[12px] text-warn-400">{status.rpc.error}</p>}
         </div>
       </Card>
 

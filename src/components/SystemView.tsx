@@ -36,7 +36,7 @@ export function SystemView() {
   const [probePath, setProbePath] = useState(process.env.NEXT_PUBLIC_ASSISTANTD_SOCKET ?? "");
   const [probeResult, setProbeResult] = useState<string | null>(null);
   const daemon = status?.mode === "daemon";
-  const daemonHttp = daemon && Boolean(status?.rpc?.url);
+  const daemonHttp = daemon && status?.daemon_transport === "http";
   const daemonReachable = daemonHttp ? Boolean(status?.rpc?.reachable) : Boolean(status?.socket.reachable);
 
   // doctor — один раз при открытии/смене режима или токена, а не на каждый 5-секундный опрос статуса
@@ -102,7 +102,7 @@ export function SystemView() {
           <Stat
             label="демон"
             value={daemonHttp ? "HTTP JSON-RPC" : "unix socket"}
-            hint={daemonHttp ? (status?.rpc?.url ?? "") : (status?.socket.path ?? "")}
+            hint={daemonHttp ? (status?.rpc?.url ?? status?.rpc?.error ?? "—") : (status?.socket.path ?? "")}
             tone={alive ? "ok" : "bad"}
           />
         ) : (
