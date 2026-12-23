@@ -1,13 +1,25 @@
 """Telegram commands and buttons (spec §10.2): one update, one transaction, the answer through the outbox."""
 
+import asyncio
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
+from ..audit import AuditLogger
+from ..manual_run import (
+    KIND_JOB,
+    KIND_SCRIPT,
+    KIND_SHELL,
+    ManualRunner,
+    PreparedCommand,
+    format_outcome,
+    split_run_arguments,
+)
 from ..reminders import InvalidReminderStateError, ReminderNotFoundError, Reminder, ReminderService
+from ..store.confirmations import APPROVED, DENIED, EXPIRED, Confirmation, ConfirmationRepo
 from ..store.db import Database
 from ..store.outbox import OutboxRepo
 from ..store.processed import ProcessedRepo
@@ -17,6 +29,9 @@ log = logging.getLogger(__name__)
 
 CHANNEL = "telegram"
 MAX_LISTED = 30                          # one Telegram message holds about that many lines
+MAX_MANUAL_PENDING = 8                   # ожидающих подтверждений на пользователя (spec §5.2)
+MAX_MANUAL_RUNNING = 4                   # одновременно исполняемых ручных команд (spec §5.2)
+MANUAL_KINDS = (KIND_SCRIPT, KIND_JOB, KIND_SHELL)
 
 USAGE = (
     "Команды:\n"
@@ -25,24 +40,46 @@ USAGE = (
     "/remind in <интервал> <текст> — напомнить через интервал (30m, 2h, 1d)\n"
     "/remind at <дата и время> <текст> — напомнить в момент (2026-12-20T09:00)\n"
     "/cancel <№> — отменить напоминание\n"
+    "/run <имя> [аргументы…] — запустить allowlist-скрипт (или job)\n"
+    "/sh <команда> — выполнить shell-команду (если включена в policy)\n"
     "/help — эта подсказка"
 )
 NO_REMINDERS = "Активных напоминаний нет."
 UNKNOWN_BUTTON = "Ошибка: не понял кнопку."
+NO_MANUAL = "Ошибка: ручное управление не настроено."
+BUTTON_RUN = "✅ Выполнить"
+BUTTON_CANCEL = "❌ Отмена"
 
 
 @dataclass(frozen=True)
 class ParsedCommand:
-    kind: Literal["status", "reminders", "remind_in", "remind_at", "cancel", "help", "unknown"]
+    kind: Literal["status", "reminders", "remind_in", "remind_at", "cancel", "help", "run", "sh", "unknown"]
     text: str = ""
     duration: str | None = None
     at: str | None = None
     reminder_id: int | None = None
 
 
+@dataclass(frozen=True)
+class _Reaction:
+    """Что ответить в чат и что сделать после коммита: кнопки и запуск ручной команды."""
+
+    reply: str = ""
+    changed: bool = False
+    keyboard: list[list[dict[str, str]]] | None = None
+    post: Callable[[], Awaitable[None]] | None = None
+
+    @classmethod
+    def of(cls, pair: tuple[str, bool]) -> "_Reaction":
+        return cls(reply=pair[0], changed=pair[1])
+
+
+_AUDIT_SECRET = re.compile(r"(?:bot)?\d{6,}:[A-Za-z0-9_-]{20,}|Bearer\s+\S+|[A-Za-z0-9_-]{32,}")
+
 _HEAD = re.compile(r"(\S+)(?:\s+(.*))?", re.DOTALL)
 _REMIND = re.compile(r"(in|at)\s+(\S+)\s+(.+)", re.IGNORECASE | re.DOTALL)
 _PLAIN = ("status", "reminders", "help")
+_MANUAL = ("run", "sh")
 
 
 def parse_command(text: str) -> ParsedCommand:
@@ -56,6 +93,8 @@ def parse_command(text: str) -> ParsedCommand:
     command = word[1:].partition("@")[0].lower()      # /status@some_bot is /status
     if not rest and command in _PLAIN:
         return ParsedCommand(command)
+    if not rest and command in _MANUAL:
+        return ParsedCommand(command, text="")        # the handler says what is missing
     if command == "cancel" and rest.isdecimal():
         return ParsedCommand("cancel", reminder_id=int(rest))
     remind = _REMIND.fullmatch(rest) if command == "remind" else None
@@ -63,12 +102,76 @@ def parse_command(text: str) -> ParsedCommand:
         how, when, reminder_text = remind[1].lower(), remind[2], remind[3]
         return ParsedCommand(f"remind_{how}", text=reminder_text,
                              duration=when if how == "in" else None, at=when if how == "at" else None)
+    if command in _MANUAL:
+        return ParsedCommand(command, text=rest.strip())
     return ParsedCommand("unknown")
 
 
 def _when(value: datetime) -> str:
     """For the person at the other end: the time of this machine, not UTC."""
     return value.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _action_for(kind: str) -> str:
+    return {KIND_SCRIPT: "manual.run_script", KIND_JOB: "manual.run_job", KIND_SHELL: "manual.shell"}.get(
+        kind, "manual.run_script")
+
+
+def _audit_safe(value: str) -> str:
+    """Секретоподобные подстроки (bot-токен, Bearer, длинные токены) в аудит не попадают."""
+    return _AUDIT_SECRET.sub("***", value)
+
+
+def _confirmation_args(confirmation: Confirmation) -> dict[str, Any]:
+    """Аргументы подтверждения для аудита: команда/аргументы — с редакцией секретов."""
+    if confirmation.kind == KIND_SHELL:
+        return {"command": _audit_safe(str(confirmation.payload.get("command", "")))}
+    raw_args = confirmation.payload.get("args", [])
+    args = [_audit_safe(str(item)) for item in raw_args] if isinstance(raw_args, list) else []
+    return {"script": confirmation.def_id, "args": args}
+
+
+def expire_overdue_confirmations(
+    *, confirmations: ConfirmationRepo, audit: AuditLogger, now: datetime,
+) -> int:
+    """pending → expired for every overdue row, with an audit row; joins the caller's transaction."""
+    expired = 0
+    for confirmation in confirmations.overdue_pending(now=now):
+        if confirmations.mark_expired(confirmation.id, now=now):
+            audit.write(
+                actor="user", actor_id=str(confirmation.user_id), action=_action_for(confirmation.kind),
+                target=confirmation.def_id, args=_confirmation_args(confirmation), result="expired",
+                detail="expired")
+            expired += 1
+    return expired
+
+
+def recover_confirmations(
+    *, confirmations: ConfirmationRepo, audit: AuditLogger, outbox: OutboxRepo, now: datetime,
+) -> dict[str, int]:
+    """Startup reconciliation of confirmations (spec §12.1), inside the caller's transaction.
+
+    Overdue pending rows expire. Approved rows with `resolved_at IS NULL` were claimed but their
+    execution never finished: they expire too, with an audit row and a message to the chat, and the
+    command is never run again (fail-safe, exactly-once).
+    """
+    expired = expire_overdue_confirmations(confirmations=confirmations, audit=audit, now=now)
+    interrupted = 0
+    for confirmation in confirmations.unfinished_approved():
+        if confirmations.mark_interrupted(confirmation.id, now=now):
+            audit.write(
+                actor="user", actor_id=str(confirmation.user_id), action=_action_for(confirmation.kind),
+                target=confirmation.def_id, args=_confirmation_args(confirmation), result="expired",
+                detail="interrupted")
+            chat_id = confirmation.payload.get("chat_id")
+            if isinstance(chat_id, int):
+                outbox.enqueue(
+                    channel=CHANNEL, payload={
+                        "text": f"⌛ Подтверждение #{confirmation.id} ({confirmation.def_id}): "
+                                "исполнение прервано рестартом, результат неизвестен.",
+                        "chat_id": chat_id}, now=now)
+            interrupted += 1
+    return {"expired": expired, "interrupted": interrupted}
 
 
 class TelegramCommandHandler:
@@ -90,7 +193,12 @@ class TelegramCommandHandler:
         now: Callable[[], datetime] = utc_now,
         on_change: Callable[[], None] = lambda: None,
         on_outbox: Callable[[], None] = lambda: None,
+        confirmations: ConfirmationRepo | None = None,
+        manual: ManualRunner | None = None,
+        audit: AuditLogger | None = None,
     ) -> None:
+        if manual is not None and (confirmations is None or audit is None):
+            raise ValueError("manual control needs confirmations and audit")
         self.allowed_user_ids = set(allowed_user_ids)   # the caller's set is not ours to share
         self._db = db
         self._reminders = reminders
@@ -100,6 +208,10 @@ class TelegramCommandHandler:
         self._now = now
         self._on_change = on_change
         self._on_outbox = on_outbox
+        self._confirmations = confirmations
+        self._manual = manual
+        self._audit = audit
+        self._tasks: set[asyncio.Task[None]] = set()
 
     async def handle_update(
         self,
@@ -115,35 +227,70 @@ class TelegramCommandHandler:
         if chat_type != "private" or user_id not in self.allowed_user_ids:
             log.debug("telegram: update %s in a %s chat from user %s is ignored", update_id, chat_type, user_id)
             return False
-        reply, changed = "", False
+        post: Callable[[], Awaitable[None]] | None = None
+        reaction = _Reaction()
         with self._db.transaction():
             now = self._now()
             if not self._processed.mark_once(CHANNEL, str(update_id), now):
                 return False
-            reply, changed = self._react(text, callback_data, now)
-            if reply:
-                self._outbox.enqueue(channel=CHANNEL, payload={"text": reply, "chat_id": chat_id}, now=now)
-        if changed:
+            self._expire_overdue(now)
+            reaction = self._react(text, callback_data, now, user_id, chat_id)
+            if reaction.reply:
+                payload: dict[str, Any] = {"text": reaction.reply, "chat_id": chat_id}
+                if reaction.keyboard is not None:
+                    payload["inline_keyboard"] = reaction.keyboard
+                self._outbox.enqueue(channel=CHANNEL, payload=payload, now=now)
+            post = reaction.post
+        if reaction.changed:
             self._on_change()
-        if reply:
+        if reaction.reply:
             self._on_outbox()
+        if post is not None:
+            self._spawn(post)
         return True
 
-    def _react(self, text: str | None, callback_data: str | None, now: datetime) -> tuple[str, bool]:
+    async def wait_background(self) -> None:
+        """Wait until the running manual commands have finished."""
+        while self._tasks:
+            tasks = list(self._tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._tasks.difference_update(tasks)
+
+    async def shutdown(self) -> None:
+        """Cut off the manual commands that are still running (the daemon is stopping)."""
+        tasks = list(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.difference_update(tasks)
+
+    def _spawn(self, post: Callable[[], Awaitable[None]]) -> None:
+        task = asyncio.create_task(post())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    def _react(
+        self, text: str | None, callback_data: str | None, now: datetime, user_id: int, chat_id: int,
+    ) -> _Reaction:
         """What to answer, and whether a reminder was changed."""
         if callback_data:
-            return self._press(callback_data)
+            return self._press(callback_data, now, user_id, chat_id)
         command = parse_command(text or "")
         if command.kind == "status":
-            return self._status_provider(), False
+            return _Reaction(self._status_provider(), False)
         if command.kind == "reminders":
-            return self._listing(), False
+            return _Reaction(self._listing(), False)
         if command.kind in ("remind_in", "remind_at"):
-            return self._create(command, now)
+            return _Reaction.of(self._create(command, now))
         if command.kind == "cancel":
-            return self._finish(command.reminder_id, lambda rid: self._reminders.cancel(rid, actor_id=CHANNEL),
-                                "отменено")
-        return USAGE, False                             # /help, and everything that is not a command
+            return _Reaction.of(self._finish(command.reminder_id, lambda rid: self._reminders.cancel(rid, actor_id=CHANNEL),
+                                             "отменено"))
+        if command.kind == "run":
+            return self._manual_run(command.text, now, user_id, chat_id)
+        if command.kind == "sh":
+            return self._manual_shell(command.text, now, user_id, chat_id)
+        return _Reaction(USAGE, False)                  # /help, and everything that is not a command
 
     def _create(self, command: ParsedCommand, now: datetime) -> tuple[str, bool]:
         try:
@@ -169,19 +316,245 @@ class TelegramCommandHandler:
             return f"Ошибка: напоминание #{reminder_id} не {what} ({exc}).", False
         return f"✅ Напоминание #{reminder.id} {what}.", True
 
-    def _press(self, callback_data: str) -> tuple[str, bool]:
+    def _press(self, callback_data: str, now: datetime, user_id: int, chat_id: int) -> _Reaction:
         parts = callback_data.split(":")
         try:
             if len(parts) == 3 and parts[:2] == ["reminder", "done"]:
-                return self._finish(int(parts[2]), lambda rid: self._reminders.done(rid, actor_id=CHANNEL),
-                                    "выполнено")
+                return _Reaction.of(self._finish(int(parts[2]), lambda rid: self._reminders.done(rid, actor_id=CHANNEL),
+                                                 "выполнено"))
             if len(parts) == 4 and parts[:2] == ["reminder", "snooze"]:
                 minutes = int(parts[3])
-                return self._finish(int(parts[2]), lambda rid: self._reminders.snooze(rid, minutes, actor_id=CHANNEL),
-                                    f"отложено на {minutes} мин")
+                return _Reaction.of(self._finish(int(parts[2]), lambda rid: self._reminders.snooze(rid, minutes, actor_id=CHANNEL),
+                                                 f"отложено на {minutes} мин"))
         except ValueError:                              # an id or a number of minutes that is not one
             pass
-        return UNKNOWN_BUTTON, False
+        if len(parts) == 3 and parts[0] == "manual" and parts[1] in ("approve", "deny"):
+            try:
+                confirmation_id = int(parts[2])
+            except ValueError:
+                return _Reaction(UNKNOWN_BUTTON, False)
+            return self._manual_press(parts[1], confirmation_id, now, user_id, chat_id)
+        return _Reaction(UNKNOWN_BUTTON, False)
+
+    # --- manual control (spec §10.2, levels 2-3) -----------------------------
+
+    def _manual_ready(self) -> bool:
+        return self._manual is not None and self._confirmations is not None and self._audit is not None
+
+    def _audit_manual(
+        self, action: str, user_id: int, target: str, result: str, *, detail: str | None = None,
+        args: dict[str, Any] | None = None,
+    ) -> None:
+        if self._audit is not None:
+            self._audit.write(actor="user", actor_id=str(user_id), action=action, target=target,
+                              args=args or {}, result=result, detail=detail)
+
+    def _manual_run(self, rest: str, now: datetime, user_id: int, chat_id: int) -> _Reaction:
+        if not self._manual_ready():
+            return _Reaction(NO_MANUAL, False)
+        try:
+            name, args = split_run_arguments(rest)
+        except ValueError as exc:
+            self._audit_manual("manual.run_script", user_id, "run", "error", detail=str(exc),
+                               args={"text": rest[:200]})
+            return _Reaction(f"Ошибка: {exc}.", False)
+        audit_args = {"script": name, "args": [_audit_safe(arg) for arg in args]}
+        if self._manual.dry_run():
+            self._audit_manual("manual.run_script", user_id, name, "denied", detail="dry_run", args=audit_args)
+            return _Reaction("Ошибка: включён dry_run — ручные команды не исполняются.", False)
+        prepared, error = self._manual.script_command(name, args)
+        if prepared is None:
+            self._audit_manual("manual.run_script", user_id, name, "error", detail=error or "unknown",
+                               args=audit_args)
+            return _Reaction(f"Ошибка: {error}.", False)
+        return self._request_manual(
+            prepared, now, user_id, chat_id, action="manual.run_script", audit_args=audit_args,
+            kind=KIND_SCRIPT, def_id=name, payload={"script": name, "args": list(args), "chat_id": chat_id})
+
+    def _manual_shell(self, rest: str, now: datetime, user_id: int, chat_id: int) -> _Reaction:
+        if not self._manual_ready():
+            return _Reaction(NO_MANUAL, False)
+        command = rest.strip()
+        if not command:
+            self._audit_manual("manual.shell", user_id, "shell", "error", detail="empty command")
+            return _Reaction("Ошибка: нужна команда: /sh <команда>.", False)
+        audit_args = {"command": _audit_safe(command)}
+        if self._manual.dry_run():
+            self._audit_manual("manual.shell", user_id, "shell", "denied", detail="dry_run", args=audit_args)
+            return _Reaction("Ошибка: включён dry_run — ручные команды не исполняются.", False)
+        prepared, error = self._manual.shell_command(command)
+        if prepared is None:
+            self._audit_manual("manual.shell", user_id, "shell", "denied", detail="disabled", args=audit_args)
+            return _Reaction(f"Ошибка: {error}.", False)
+        return self._request_manual(
+            prepared, now, user_id, chat_id, action="manual.shell", audit_args=audit_args,
+            kind=KIND_SHELL, def_id="shell", payload={"command": command, "chat_id": chat_id})
+
+    def _request_manual(
+        self, prepared: PreparedCommand, now: datetime, user_id: int, chat_id: int, *,
+        action: str, audit_args: dict[str, Any], kind: str, def_id: str, payload: dict[str, Any],
+    ) -> _Reaction:
+        if not self._manual.confirm_required():
+            if len(self._tasks) >= MAX_MANUAL_RUNNING:
+                self._audit_manual(action, user_id, prepared.target, "denied", detail="busy", args=audit_args)
+                return _Reaction(f"Ошибка: уже выполняется {MAX_MANUAL_RUNNING} ручные команды, подождите.", False)
+            self._audit_manual(action, user_id, prepared.target, "requested", detail="immediate",
+                               args=audit_args)
+            post = self._execution(prepared, user_id, chat_id, confirmation_id=None, action=action,
+                                   audit_args=audit_args)
+            return _Reaction("⏳ Запускаю…", False, post=post)
+        if self._confirmations.count_pending_for_user(user_id) >= MAX_MANUAL_PENDING:
+            self._audit_manual(action, user_id, prepared.target, "denied", detail="too_many_pending",
+                               args=audit_args)
+            return _Reaction(
+                f"Ошибка: слишком много ожидающих подтверждений (не больше {MAX_MANUAL_PENDING}).", False)
+        expires_at = now + self._manual.confirmation_timeout()
+        confirmation_id = self._confirmations.create(
+            kind=kind, def_type="manual", def_id=def_id, payload=payload, channel=CHANNEL,
+            user_id=user_id, created_at=now, expires_at=expires_at)
+        self._audit_manual(action, user_id, prepared.target, "requested",
+                           detail=f"confirmation {confirmation_id}", args=audit_args)
+        text = f"Подтвердите выполнение:\n{prepared.description}\n\nЗапустить?"
+        keyboard = [[{"text": BUTTON_RUN, "callback_data": f"manual:approve:{confirmation_id}"},
+                     {"text": BUTTON_CANCEL, "callback_data": f"manual:deny:{confirmation_id}"}]]
+        return _Reaction(text, False, keyboard=keyboard)
+
+    def _prepare_from_confirmation(self, confirmation: Confirmation) -> tuple[PreparedCommand | None, str | None]:
+        if self._manual is None:
+            return None, "ручное управление не настроено"
+        if confirmation.kind == KIND_SHELL:
+            command = confirmation.payload.get("command")
+            if not isinstance(command, str):
+                return None, "повреждённое подтверждение"
+            return self._manual.shell_command(command)
+        if confirmation.kind == KIND_SCRIPT:
+            raw_args = confirmation.payload.get("args", [])
+            if not isinstance(raw_args, list):
+                return None, "повреждённое подтверждение"
+            return self._manual.script_command(confirmation.def_id, tuple(str(a) for a in raw_args))
+        return None, "неизвестный вид команды"
+
+    def _manual_press(
+        self, word: str, confirmation_id: int, now: datetime, user_id: int, chat_id: int,
+    ) -> _Reaction:
+        if not self._manual_ready():
+            return _Reaction(NO_MANUAL, False)
+        confirmation = self._confirmations.get(confirmation_id)
+        if confirmation is None:
+            return _Reaction(f"Ошибка: подтверждение #{confirmation_id} не найдено.", False)
+        if confirmation.kind not in MANUAL_KINDS:
+            return _Reaction(UNKNOWN_BUTTON, False)
+        action = _action_for(confirmation.kind)
+        audit_args = _confirmation_args(confirmation)
+        if user_id != confirmation.user_id:
+            self._audit_manual(action, user_id, confirmation.def_id, "denied", detail="not_requester",
+                               args=audit_args)
+            return _Reaction("Ошибка: это подтверждение создано другим пользователем.", False)
+        if confirmation.payload.get("chat_id") != chat_id:
+            self._audit_manual(action, user_id, confirmation.def_id, "denied", detail="chat_mismatch",
+                               args=audit_args)
+            return _Reaction("Ошибка: это подтверждение создано в другом чате.", False)
+        if confirmation.status != "pending":
+            if confirmation.status == APPROVED and confirmation.resolved_at is None:
+                return _Reaction("Ошибка: подтверждение уже выполняется.", False)
+            if confirmation.status == EXPIRED:
+                return _Reaction("Ошибка: подтверждение истекло.", False)
+            return _Reaction("Ошибка: подтверждение уже обработано.", False)
+        if now >= confirmation.expires_at:
+            if self._confirmations.mark_expired(confirmation_id, now=now):
+                self._audit_manual(action, user_id, confirmation.def_id, "expired", detail="expired",
+                                   args=audit_args)
+            return _Reaction("Ошибка: подтверждение истекло.", False)
+        if word == "deny":
+            if self._confirmations.claim(confirmation_id, DENIED, now=now):
+                self._audit_manual(action, user_id, confirmation.def_id, "denied", detail="denied_by_user",
+                                   args=audit_args)
+                return _Reaction("❌ Отменено.", False)
+            return _Reaction("Ошибка: подтверждение уже обработано.", False)
+        # approve: policy сверяется заново — с момента запроса reload мог всё поменять
+        if self._manual.dry_run():
+            if self._confirmations.claim(confirmation_id, DENIED, now=now):
+                self._audit_manual(action, user_id, confirmation.def_id, "denied", detail="dry_run",
+                                   args=audit_args)
+            return _Reaction("Ошибка: включён dry_run — ручные команды не исполняются.", False)
+        prepared, error = self._prepare_from_confirmation(confirmation)
+        if prepared is None:
+            if self._confirmations.claim(confirmation_id, DENIED, now=now):
+                self._audit_manual(action, user_id, confirmation.def_id, "denied",
+                                   detail=error or "not allowed", args=audit_args)
+            return _Reaction(f"Ошибка: {error}.", False)
+        if len(self._tasks) >= MAX_MANUAL_RUNNING:
+            self._audit_manual(action, user_id, confirmation.def_id, "denied", detail="busy", args=audit_args)
+            return _Reaction(f"Ошибка: уже выполняется {MAX_MANUAL_RUNNING} ручные команды, подождите.", False)
+        if not self._confirmations.claim(confirmation_id, APPROVED, now=now):
+            return _Reaction("Ошибка: подтверждение уже обработано или истекло.", False)
+        post = self._execution(prepared, user_id, chat_id, confirmation_id=confirmation_id, action=action,
+                               audit_args=audit_args)
+        return _Reaction("▶️ Запускаю…", False, post=post)
+
+    def _execution(
+        self, prepared: PreparedCommand, user_id: int, chat_id: int, *,
+        confirmation_id: int | None, action: str, audit_args: dict[str, Any],
+    ) -> Callable[[], Awaitable[None]]:
+        async def run() -> None:
+            try:
+                await self._execute(prepared, user_id, chat_id, confirmation_id=confirmation_id,
+                                    action=action, audit_args=audit_args)
+            except Exception:
+                log.exception("telegram: ручная команда %s не завершилась", prepared.target)
+
+        return run
+
+    async def _execute(
+        self, prepared: PreparedCommand, user_id: int, chat_id: int, *,
+        confirmation_id: int | None, action: str, audit_args: dict[str, Any],
+    ) -> None:
+        if not self._manual_ready():
+            return
+        # policy перепроверяется прямо перед запуском (reload мог выключить shell/dry_run/убрать скрипт)
+        error: str | None = None
+        detail: str | None = None
+        fresh: PreparedCommand | None = None
+        if self._manual.dry_run():
+            error = "включён dry_run — ручные команды не исполняются"
+            detail = "dry_run"
+        elif user_id not in self.allowed_user_ids:
+            error = "пользователь больше не в allowlist"
+            detail = "not_allowed"
+        elif prepared.kind == KIND_SHELL:
+            fresh, error = self._manual.shell_command(prepared.command or "")
+        elif prepared.kind == KIND_SCRIPT:
+            fresh, error = self._manual.script_command(prepared.target, prepared.args)
+        else:
+            error = "неизвестный вид команды"
+        if fresh is None:
+            with self._db.transaction():
+                now = self._now()
+                self._audit_manual(action, user_id, prepared.target, "denied",
+                                   detail=detail or error or "not allowed", args=audit_args)
+                if confirmation_id is not None:
+                    self._confirmations.reject_approved(confirmation_id, now=now)
+                self._outbox.enqueue(
+                    channel=CHANNEL, payload={"text": f"❌ Не выполнено: {error}.", "chat_id": chat_id}, now=now)
+            self._on_outbox()
+            return
+        outcome = await self._manual.run(fresh)
+        text = format_outcome(fresh, outcome)
+        result = "ok" if outcome.ok else "error"
+        detail = (f"error={outcome.error}" if outcome.error is not None
+                  else f"exit={outcome.exit_code} timeout={outcome.timed_out}")
+        with self._db.transaction():
+            now = self._now()
+            self._audit_manual(action, user_id, prepared.target, result, detail=detail, args=audit_args)
+            if confirmation_id is not None:
+                self._confirmations.finish(confirmation_id, now=now)
+            self._outbox.enqueue(channel=CHANNEL, payload={"text": text, "chat_id": chat_id}, now=now)
+        self._on_outbox()
+
+    def _expire_overdue(self, now: datetime) -> None:
+        if self._confirmations is None or self._audit is None:
+            return
+        expire_overdue_confirmations(confirmations=self._confirmations, audit=self._audit, now=now)
 
     def _listing(self) -> str:
         active = [reminder for status in ("pending", "notified") for reminder in self._reminders.list(status)]

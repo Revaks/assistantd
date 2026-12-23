@@ -1452,3 +1452,66 @@ async def test_run_daemon_returns_one_when_start_is_refused(tmp_path, monkeypatc
         assert await run_daemon(p) == 1
     assert any("symbolic link" in record.getMessage() for record in caplog.records)
     assert all(record.exc_info is None for record in caplog.records)
+
+
+# Manual control from Telegram: startup recovery and the watchdog sweep
+
+
+def _insert_confirmation(p, *, kind, def_id, payload, status, created_at, expires_at, resolved_at=None):
+    con = sqlite3.connect(p.db_path)
+    con.execute(
+        "INSERT INTO pending_confirmations "
+        "(kind, def_type, def_id, run_payload_json, channel, user_id, created_at, expires_at, status, resolved_at) "
+        "VALUES (?, 'manual', ?, ?, 'telegram', 1, ?, ?, ?, ?)",
+        (kind, def_id, json.dumps(payload), format_utc(created_at), format_utc(expires_at), status,
+         None if resolved_at is None else format_utc(resolved_at)))
+    con.commit()
+    con.close()
+
+
+async def test_startup_recovery_expires_interrupted_and_overdue_manual_confirmations(tmp_path, fake_telegram):
+    p = telegram_paths(tmp_path)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    await stopped(d)
+    now = utc_now()
+    _insert_confirmation(
+        p, kind="manual_shell", def_id="shell", payload={"command": "echo hi", "chat_id": 1},
+        status="approved", created_at=now - timedelta(minutes=1), expires_at=now + timedelta(minutes=5))
+    _insert_confirmation(
+        p, kind="manual_run", def_id="backup", payload={"script": "backup", "args": [], "chat_id": 1},
+        status="pending", created_at=now - timedelta(minutes=5), expires_at=now - timedelta(seconds=1))
+
+    d2 = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d2.start()
+    try:
+        rows = db_rows(p, "SELECT status, resolved_at IS NOT NULL FROM pending_confirmations ORDER BY id")
+        assert rows == [("expired", 1), ("expired", 1)]
+        audits = db_rows(p, "SELECT action, result, detail FROM audit_log "
+                            "WHERE action IN ('manual.run_script', 'manual.shell') ORDER BY id")
+        assert audits == [("manual.run_script", "expired", "expired"),
+                          ("manual.shell", "expired", "interrupted")]
+        tg = fake_telegram.made[-1]
+        await until(lambda: len(tg.sent) == 1, what="the interrupted notice")
+        assert "прервано рестартом, результат неизвестен" in tg.sent[0]["text"]
+        assert tg.sent[0]["chat_id"] == 1
+    finally:
+        await stopped(d2)
+
+
+async def test_watchdog_expires_overdue_manual_confirmations(tmp_path, fake_telegram, monkeypatch):
+    monkeypatch.setattr(daemon_module, "WATCHDOG_INTERVAL", 0.05)
+    p = telegram_paths(tmp_path)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        now = utc_now()
+        _insert_confirmation(
+            p, kind="manual_run", def_id="backup", payload={"script": "backup", "args": [], "chat_id": 1},
+            status="pending", created_at=now - timedelta(minutes=5), expires_at=now - timedelta(seconds=1))
+        await until(lambda: db_rows(p, "SELECT status FROM pending_confirmations") == [("expired",)],
+                    what="the watchdog sweep")
+        audits = db_rows(p, "SELECT action, result, detail FROM audit_log WHERE action = 'manual.run_script'")
+        assert audits == [("manual.run_script", "expired", "expired")]
+    finally:
+        await stopped(d)

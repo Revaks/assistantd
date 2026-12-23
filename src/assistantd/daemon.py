@@ -20,7 +20,7 @@ from .channels.base import OutboxTransport
 from .channels.desktop import DesktopChannel
 from .channels.http_server import CURRENT_SERVER, HttpRpcServer
 from .channels.telegram import TelegramChannel
-from .channels.telegram_commands import TelegramCommandHandler
+from .channels.telegram_commands import TelegramCommandHandler, expire_overdue_confirmations, recover_confirmations
 from .channels.unix_server import UnixRpcServer
 from .config.loader import ConfigError, ConfigLoader, ConfigSnapshot
 from .housekeeping import Housekeeping
@@ -30,6 +30,8 @@ from .paths import DataPaths
 from .reminders import ReminderService
 from .rpc import RpcDispatcher
 from .scheduler import Scheduler
+from .manual_run import ManualRunner
+from .store.confirmations import ConfirmationRepo
 from .store.db import Database
 from .store.meta import MetaRepo
 from .store.outbox import OutboxRepo
@@ -90,10 +92,12 @@ class Daemon:
         *,
         outbox_transports: Mapping[str, OutboxTransport] | None = None,
         notify: Callable[[str], None] | None = None,
+        manual_runner: ManualRunner | None = None,
     ) -> None:
         self._paths = paths
         self._injected = dict(outbox_transports or {})
         self._notify = notify if notify is not None else sd_notify
+        self._manual_runner = manual_runner          # tests inject one with a fake executor
 
         self._loader: ConfigLoader | None = None
         self._snapshot: ConfigSnapshot | None = None
@@ -240,6 +244,12 @@ class Daemon:
         await self._reminders.fire_due(now, at_start=True)   # anything overdue while off is missed (spec §12.1)
         if was_unclean:
             self._alert("assistantd: перезапуск после сбоя")
+        with self._db.transaction():
+            recovered = recover_confirmations(
+                confirmations=ConfirmationRepo(self._db), audit=self._audit,
+                outbox=self._outbox_repo, now=now)
+        if recovered["expired"] or recovered["interrupted"]:
+            self._wake_outbox()
 
     def _interrupt_unfinished(self, now: datetime) -> int:
         """Mark the runs an earlier life left unfinished; return how many there were."""
@@ -265,11 +275,14 @@ class Daemon:
 
     def _make_telegram(self) -> None:
         policy = self._snapshot.policy.telegram
+        runner = self._manual_runner or ManualRunner(
+            config_dir=self._paths.config_dir, policy_provider=lambda: self._snapshot.policy)
         handler = TelegramCommandHandler(
             db=self._db, reminders=self._reminders, outbox=self._outbox_repo, processed=self._processed_repo,
             allowed_user_ids=set(policy.allowed_user_ids),
             status_provider=lambda: self._api.status_summary(),
-            on_change=self._wake_scheduler, on_outbox=self._wake_outbox)
+            on_change=self._wake_scheduler, on_outbox=self._wake_outbox,
+            confirmations=ConfirmationRepo(self._db), manual=runner, audit=self._audit)
         channel = TelegramChannel(token=self._telegram_token, allowed_user_ids=set(policy.allowed_user_ids),
                                   handler=handler, meta=self._meta)
         self._telegram_handler, self._telegram = handler, channel
@@ -403,6 +416,11 @@ class Daemon:
                 await self._telegram.stop()
             except Exception:
                 log.exception("assistantd: the Telegram channel did not stop cleanly")
+        if self._telegram_handler is not None:
+            try:
+                await self._telegram_handler.shutdown()
+            except Exception:
+                log.exception("assistantd: the Telegram handler did not stop cleanly")
         try:
             if self._db is not None:
                 try:
@@ -580,7 +598,7 @@ class Daemon:
             self._http_server = server
 
     async def _restart_telegram(self, snapshot: ConfigSnapshot) -> None:
-        old, self._telegram, self._telegram_handler = self._telegram, None, None
+        old, old_handler, self._telegram, self._telegram_handler = self._telegram, self._telegram_handler, None, None
         self._transports.pop("telegram", None)
         self._transports.update(self._injected)
         if old is not None:
@@ -588,6 +606,11 @@ class Daemon:
                 await old.stop()
             except Exception:
                 log.exception("assistantd: the Telegram channel did not stop cleanly")
+        if old_handler is not None:
+            try:
+                await old_handler.shutdown()
+            except Exception:
+                log.exception("assistantd: the Telegram handler did not stop cleanly")
         if not self._telegram_enabled:
             return
         try:
@@ -619,6 +642,15 @@ class Daemon:
         while True:
             await asyncio.sleep(WATCHDOG_INTERVAL)
             self._notify("WATCHDOG=1")
+            self._expire_manual_confirmations()
+
+    def _expire_manual_confirmations(self) -> None:
+        try:
+            with self._db.transaction():
+                expire_overdue_confirmations(
+                    confirmations=ConfirmationRepo(self._db), audit=self._audit, now=utc_now())
+        except Exception:
+            log.exception("assistantd: the overdue manual confirmations could not be expired")
 
     # --- doctor --------------------------------------------------------------
 
