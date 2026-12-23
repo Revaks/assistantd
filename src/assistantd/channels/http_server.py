@@ -108,6 +108,10 @@ class HttpRpcServer:
     async def start(self) -> None:
         if self._runner is not None:
             raise RuntimeError("the HTTP server is already running")
+        if self._stop_task is not None:
+            if not self._stop_task.done():
+                raise RuntimeError("the HTTP server is still stopping")
+            self._stop_task = None                        # a finished stop: the object may serve again
         app = web.Application(client_max_size=MAX_BODY_BYTES)
         app.router.add_post("/rpc", self._handle)
         # The access log would keep the line of every request, the refused ones included.

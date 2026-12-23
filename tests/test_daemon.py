@@ -1377,6 +1377,69 @@ async def test_a_startup_alert_reaches_telegram_too(tmp_path, fake_telegram):
         await stopped(d)
 
 
+async def test_a_server_that_came_up_after_the_stop_began_is_stopped_at_once(tmp_path, monkeypatch):
+    p = paths(tmp_path)
+    write_secret(p, "api_token", HTTP_TOKEN)
+    port, other = free_port(), free_port()
+    write_policy(p, http_policy(port))
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = daemon_module.HttpRpcServer.start
+
+        async def slow_start(self):
+            entered.set()
+            await release.wait()
+            await original(self)
+
+        monkeypatch.setattr(daemon_module.HttpRpcServer, "start", slow_start)
+        write_policy(p, http_policy(other))
+        reloading = asyncio.create_task(d.reload_config())   # the old server is stopped, the new one is coming up
+        await asyncio.wait_for(entered.wait(), 5.0)
+        await stopped(d)                                     # the stop does not wait for that reload for ever
+        release.set()
+        await asyncio.wait_for(reloading, 5.0)
+    finally:
+        release.set()
+        await stopped(d)
+    with pytest.raises(ClientConnectorError):                # the server that came up too late was stopped at once
+        await http_rpc(other, STATUS_BODY, auth=f"Bearer {HTTP_TOKEN}")
+
+
+async def test_a_retired_http_server_is_still_stopped_when_its_deferred_stop_was_cut_short(tmp_path, monkeypatch):
+    p = paths(tmp_path)
+    write_secret(p, "api_token", HTTP_TOKEN)
+    port, other = free_port(), free_port()
+    write_policy(p, http_policy(port))
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    original_stop = daemon_module.HttpRpcServer.stop
+    first_call = True
+
+    async def slow_first_stop(self):
+        nonlocal first_call
+        if first_call:
+            first_call = False
+            await asyncio.sleep(5)                       # longer than the shutdown grace: the deferred task is cut
+        await original_stop(self)
+
+    try:
+        monkeypatch.setattr(daemon_module, "SHUTDOWN_GRACE", 0.1)
+        monkeypatch.setattr(daemon_module.HttpRpcServer, "stop", slow_first_stop)
+        write_policy(p, http_policy(other))
+        reload_body = '{"jsonrpc":"2.0","id":1,"method":"config.reload","params":{}}'
+        status, _ = await http_rpc(port, reload_body, auth=f"Bearer {HTTP_TOKEN}")
+        assert status == 200
+        started = asyncio.get_running_loop().time()
+        await asyncio.wait_for(d.stop(), 5.0)
+        assert asyncio.get_running_loop().time() - started < 3.0
+    finally:
+        await stopped(d)
+    with pytest.raises(ClientConnectorError):            # the retired server was still stopped by the shutdown
+        await http_rpc(port, STATUS_BODY, auth=f"Bearer {HTTP_TOKEN}")
+
+
 async def test_run_daemon_returns_one_when_start_is_refused(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(daemon_module, "configure_logging", lambda *args, **kwargs: None)
     p = paths(tmp_path)

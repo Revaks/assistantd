@@ -277,6 +277,24 @@ async def test_stop_lets_a_request_in_flight_finish_only_as_long_as_it_was_told(
     assert 0.15 <= taken <= 4.0
 
 
+async def test_the_same_server_can_serve_again_after_a_stop(tmp_path):
+    port = free_port()
+    server = HttpRpcServer(host="127.0.0.1", port=port, dispatcher=ping(), token=TOKEN,
+                           allowed_cidrs=["127.0.0.1/32"])
+    await server.start()
+    status, _, _ = await post(f"http://127.0.0.1:{port}/rpc", headers=BEARER)
+    assert status == 200
+    await server.stop()
+    await server.start()
+    try:
+        status, _, _ = await post(f"http://127.0.0.1:{port}/rpc", headers=BEARER)
+        assert status == 200
+    finally:
+        await server.stop()
+    with pytest.raises(ClientConnectorError):
+        await post(f"http://127.0.0.1:{port}/rpc", headers=BEARER)
+
+
 async def test_the_server_cannot_be_started_twice(tmp_path):
     s = await opened(tmp_path)
     try:

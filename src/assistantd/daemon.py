@@ -126,6 +126,7 @@ class Daemon:
         self._reload_lock = asyncio.Lock()
         self._http_start_lock = asyncio.Lock()
         self._deferred_restarts: set[asyncio.Task[None]] = set()
+        self._retiring_http: set[HttpRpcServer] = set()   # asked to stop, maybe still finishing
         self._desktop_enabled = False
         self._telegram_enabled = False
         self._telegram_token: str | None = None
@@ -441,6 +442,11 @@ class Daemon:
                 await server.stop()
             except Exception:
                 log.exception("assistantd: %s did not stop cleanly", what)
+        for server in list(self._retiring_http):         # a stop cut short by a cancelled caller ends here
+            try:
+                await server.stop()
+            except Exception:
+                log.exception("assistantd: the HTTP server did not stop cleanly")
 
     async def _cleanup_failed_start(self) -> None:
         tasks = [task for task in (self._scheduler_task, self._outbox_task, self._housekeeping_task,
@@ -531,8 +537,9 @@ class Daemon:
             await self._start_http_server()
 
     async def _stop_http(self, server: HttpRpcServer) -> None:
-        """Stop the server while it stays ours until it has really stopped: a stop cut short by
-        the daemon's own shutdown finds it in `self._http_server` and waits for the same end."""
+        """Stop the server while it stays known to the daemon until its stop has really finished:
+        a stop cut short by a cancelled caller is awaited again in `_stop_servers`."""
+        self._retiring_http.add(server)
         try:
             await server.stop()
         except Exception:
@@ -556,6 +563,13 @@ class Daemon:
             except Exception as exc:
                 log.exception("assistantd: the HTTP server could not be started")
                 self._alert(f"assistantd: HTTP-сервер не запущен ({type(exc).__name__})", severity="critical")
+                return
+            if self._stop_event.is_set():                # the stop began while the server was coming up
+                self._retiring_http.add(server)
+                try:
+                    await server.stop()
+                except Exception:
+                    log.exception("assistantd: the HTTP server did not stop cleanly")
                 return
             self._http_server = server
 
