@@ -3,11 +3,12 @@ import { defineConfig } from "vitest/config";
 
 export default defineConfig({
   resolve: {
-    // the same alias the app uses in tsconfig.json ("@/*" -> "./src/*")
+    // тот же алиас, что и в tsconfig.json ("@/*" -> "./src/*")
     alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
   },
   test: {
     environment: "node",
     include: ["tests/web/**/*.test.ts"],
+    setupFiles: ["tests/web/setup.ts"],
   },
 });

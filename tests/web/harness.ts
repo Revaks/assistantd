@@ -5,7 +5,7 @@ import { AuditLogger, OutboxSender, ReminderService, type Clock } from "@/core/s
 import type { OutboxTransport } from "@/core/transports";
 import type { ChannelName, OutboxRow } from "@/core/types";
 
-/** A clock that moves only when a test says so (same idea as the selftest harness). */
+/** Часы, которые идут только по команде теста (как в стенде selftest). */
 export class FakeClock implements Clock {
   constructor(public t: number) {}
 
@@ -32,7 +32,7 @@ export class RecordingTransport implements OutboxTransport {
   }
 }
 
-/** An isolated core on a memory store and a fixed clock: nothing here touches PostgreSQL or the network. */
+/** Изолированное ядро на MemoryStore и фиксированных часах: ни PostgreSQL, ни сети. */
 export function makeHarness(policy: PolicyConfig = structuredClone(DEFAULT_POLICY)) {
   const store = new MemoryStore();
   const bus = new EventBus();

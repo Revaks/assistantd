@@ -83,15 +83,22 @@ export class Engine {
   static async instance(): Promise<Engine> {
     if (g.__assistantdEngine && !g.__assistantdEngine.stopped) return g.__assistantdEngine;
     if (!g.__assistantdEnginePromise) {
-      g.__assistantdEnginePromise = (async () => {
+      const promise: Promise<Engine> = (async () => {
         const engine = new Engine();
         await engine.init();
-        g.__assistantdEngine = engine;
         return engine;
-      })().catch((err) => {
-        g.__assistantdEnginePromise = undefined;
-        throw err;
-      });
+      })().then(
+        (engine) => {
+          // если, пока шёл init(), синглтон сбросили, старый движок не должен занять его место
+          if (g.__assistantdEnginePromise === promise) g.__assistantdEngine = engine;
+          return engine;
+        },
+        (err) => {
+          if (g.__assistantdEnginePromise === promise) g.__assistantdEnginePromise = undefined;
+          throw err;
+        },
+      );
+      g.__assistantdEnginePromise = promise;
     }
     return g.__assistantdEnginePromise;
   }
@@ -877,10 +884,12 @@ export function getEngine(): Promise<Engine> {
   return Engine.instance();
 }
 
-/** Test seam: forget the singleton, so the next `getEngine()` builds a fresh engine (memory store). */
-export function resetEngineForTests(): void {
+/** Тестовый шов: остановить текущий движок (таймеры и хранилище) и забыть синглтон. */
+export async function resetEngineForTests(): Promise<void> {
+  const old = g.__assistantdEngine;
   g.__assistantdEngine = undefined;
   g.__assistantdEnginePromise = undefined;
+  if (old) await old.shutdown({ reason: "tests" });
 }
 
 export function redactForLog(value: unknown): unknown {

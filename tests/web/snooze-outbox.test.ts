@@ -11,7 +11,9 @@ describe("snooze and the outbox", () => {
     const fired = await h.store.listOutbox({ status: "pending" });
     expect(fired.map((m) => [m.reminderId, m.generation, m.channel])).toEqual([[row.id, 0, "desktop"]]);
 
+    const wakesBefore = h.wakes();
     const snoozed = await h.reminders.snooze(row.id, 10, "user");
+    expect(h.wakes()).toBe(wakesBefore + 1); // будит отправителя сама отмена, а не что-то прежнее
     expect(snoozed).toMatchObject({ status: "pending", snoozeCount: 1, generation: 1, misfire: false, notifiedAt: null });
     expect(await h.store.listOutbox({ status: "pending" })).toEqual([]); // the old generation is gone before it goes out
 
@@ -22,7 +24,6 @@ describe("snooze and the outbox", () => {
     await h.outbox.processOnce();
     expect(h.desktop.sends).toHaveLength(1);
     expect(h.desktop.sends[0].payload.text).toBe("⏰ созвон");
-    expect(h.wakes()).toBeGreaterThan(0); // the outbox sender was woken
   });
 
   it("keeps what was already sent as history", async () => {

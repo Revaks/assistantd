@@ -4,7 +4,7 @@
 
 ## Требования
 
-* Node.js 22+
+* Node.js 22.12+ (Vitest 5 требует `^22.12 || ^24 || >=26`)
 * PostgreSQL — опционально. Без `DATABASE_URL` встроенное ядро работает в памяти процесса.
 
 ## Установка
@@ -28,7 +28,7 @@ npm run build
 npm test        # Vitest: 22 selftest-кейса, HTTP API /api/rpc, policy, редакция секретов, snooze-outbox
 ```
 
-`npm test` не требует PostgreSQL и сети: ядро стенда поднимается на `MemoryStore`, HTTP-маршрут вызывается напрямую как функция.
+`npm test` не требует PostgreSQL и сети: ядро стенда поднимается на `MemoryStore`, HTTP-маршрут вызывается напрямую как функция, а `tests/web/setup.ts` на каждый тест сбрасывает `DATABASE_URL` и `ASSISTANTD_*`, чтобы окружение shell не влияло.
 
 ## Режимы
 
@@ -124,7 +124,7 @@ CLI (`assistant`) говорит с демоном через сокет; код
 
 * Telegram — в веб-стенде только исходящая доставка `sendMessage` и проверка `getMe` в `doctor`; входящий polling, команды и callback-кнопки реализованы в Python-демоне (`src/assistantd/`).
 * `run_script` / `systemctl` / песочница остаются за рамками стенда: веб-стенд не выполняет shell; `sd_notify` и systemd watchdog есть в Python-демоне.
-* Нет Jest/Vitest-раннера: 22 selftest-кейса запускаются в панели (раздел «Система») или через RPC `system.selftest`.
+* Браузерных тестов UI нет: ядро и HTTP-маршруты покрыты Vitest (`npm test`), а 22 selftest-кейса по-прежнему запускаются и в панели (раздел «Система»), и через RPC `system.selftest`.
 * Панель не публикуется в сеть: HTTP API по умолчанию выключен, панель ограничена loopback.
 
 ## Что дальше

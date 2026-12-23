@@ -1,12 +1,12 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { POST } from "@/app/api/rpc/route";
 import { getEngine, resetEngineForTests } from "@/core/engine";
+import { PEER_IP_HEADER } from "@/lib/peer";
 import { resetBucket } from "@/lib/rateLimit";
 
-const PEER_HEADER = "x-assistantd-peer-ip";
 const STATUS_BODY = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "system.status", params: {} });
 
-// the HTTP API is enabled only by policy; the tests below turn it on in the in-memory engine
+// HTTP API включается только политикой; тесты ниже включают его во встроенном ядре в памяти
 const HTTP_POLICY = {
   network: {
     http: {
@@ -25,6 +25,9 @@ type RpcBody = { jsonrpc?: string; id?: unknown; result?: Record<string, unknown
 
 async function enabledEngine() {
   const engine = await getEngine();
+  // стенд в тестах всегда встроенный и в памяти: setup.ts изолирует DATABASE_URL и ASSISTANTD_*
+  expect(engine.mode).toBe("embedded");
+  expect(engine.storageKind).toBe("memory");
   await engine.applyPolicyDoc(HTTP_POLICY, { persist: false, actor: "test" });
   return engine;
 }
@@ -32,7 +35,7 @@ async function enabledEngine() {
 function rpcRequest(opts: { peer?: string; token?: string | null; body?: string; headers?: Record<string, string> } = {}) {
   const headers: Record<string, string> = {
     "content-type": "application/json",
-    [PEER_HEADER]: opts.peer ?? "127.0.0.1",
+    [PEER_IP_HEADER]: opts.peer ?? "127.0.0.1",
     ...(opts.headers ?? {}),
   };
   if (opts.token) headers.authorization = `Bearer ${opts.token}`;
@@ -49,14 +52,13 @@ async function call(opts: Parameters<typeof rpcRequest>[0] = {}) {
 const PEERS = ["127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5", "10.1.2.3"];
 
 describe("POST /api/rpc — HTTP JSON-RPC of the stand", () => {
-  beforeEach(() => {
-    resetEngineForTests(); // a fresh in-memory engine per test: no PostgreSQL, no network
+  beforeEach(async () => {
+    await resetEngineForTests(); // свежий движок в памяти на каждый тест: ни PostgreSQL, ни сети
     for (const ip of PEERS) resetBucket(`auth:${ip}`);
   });
 
   afterAll(async () => {
-    await (await getEngine()).shutdown({ reason: "tests" });
-    resetEngineForTests();
+    await resetEngineForTests();
   });
 
   it("is switched off until the policy enables it", async () => {
@@ -127,7 +129,10 @@ describe("POST /api/rpc — HTTP JSON-RPC of the stand", () => {
     }
     const limited = await call({ peer, token: "bad" });
     expect(limited.status).toBe(429);
-    expect(limited.headers.get("retry-after")).toBe("60");
+    const retryAfter = Number(limited.headers.get("retry-after"));
+    expect(Number.isInteger(retryAfter)).toBe(true);
+    expect(retryAfter).toBeLessThanOrEqual(60); // остаток окна в 60 с; на медленной машине он меньше
+    expect(retryAfter).toBeGreaterThan(0);
     expect(limited.body?.error?.code).toBe(-32002);
     // the limiter is ahead of the token check: even the right token is refused for now
     expect((await call({ peer, token: engine.apiToken })).status).toBe(429);
@@ -143,6 +148,20 @@ describe("POST /api/rpc — HTTP JSON-RPC of the stand", () => {
     const edge = await call({ peer: "127.0.0.4", token: engine.apiToken, body: "x".repeat(64 * 1024) });
     expect(edge.status).toBe(200); // read in full → then it is only "not JSON"
     expect(edge.body?.error?.code).toBe(-32700);
+  });
+
+  it("a declared Content-Length over the limit is refused before the body is read", async () => {
+    const engine = await enabledEngine();
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      [PEER_IP_HEADER]: "127.0.0.4",
+      authorization: `Bearer ${engine.apiToken}`,
+      "content-length": String(64 * 1024 + 1), // заявлено больше лимита, а тело — маленькое
+    };
+    const response = await POST(new Request("http://127.0.0.1:3000/api/rpc", { method: "POST", headers }));
+    expect(response.status).toBe(413);
+    const body = (await response.json()) as RpcBody;
+    expect(body.error?.message).toContain(String(64 * 1024));
   });
 
   it("a body that is not JSON is a JSON-RPC parse error, not a crash", async () => {
