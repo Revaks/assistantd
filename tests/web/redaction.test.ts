@@ -32,7 +32,7 @@ describe("secret redaction", () => {
     expect(out).not.toContain("eyJhbGciOiJIUzI1NiJ9");
     expect(out).toContain("бот");
     expect(out.match(/\[redacted\]/g)?.length).toBeGreaterThanOrEqual(2);
-    expect(redactText("x".repeat(40))).toBe(REDACTED); // a long random-looking token on its own
+    expect(redactText("x".repeat(40))).toBe(REDACTED); // длинный токен, похожий на случайный, сам по себе
   });
 
   it("truncates a long text to 480 characters plus an ellipsis", () => {

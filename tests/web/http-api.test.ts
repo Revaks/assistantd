@@ -134,9 +134,9 @@ describe("POST /api/rpc — HTTP JSON-RPC of the stand", () => {
     expect(retryAfter).toBeLessThanOrEqual(60); // остаток окна в 60 с; на медленной машине он меньше
     expect(retryAfter).toBeGreaterThan(0);
     expect(limited.body?.error?.code).toBe(-32002);
-    // the limiter is ahead of the token check: even the right token is refused for now
+    // лимитер стоит раньше проверки токена: даже верный токен пока отклоняется
     expect((await call({ peer, token: engine.apiToken })).status).toBe(429);
-    // and another peer is not affected
+    // а другой адрес это не задевает
     expect((await call({ peer: "127.0.0.5", token: engine.apiToken })).status).toBe(200);
   });
 
@@ -146,7 +146,7 @@ describe("POST /api/rpc — HTTP JSON-RPC of the stand", () => {
     expect(over.status).toBe(413);
     expect(over.body?.error?.message).toContain(String(64 * 1024));
     const edge = await call({ peer: "127.0.0.4", token: engine.apiToken, body: "x".repeat(64 * 1024) });
-    expect(edge.status).toBe(200); // read in full → then it is only "not JSON"
+    expect(edge.status).toBe(200); // прочитано целиком → дальше только «не JSON»
     expect(edge.body?.error?.code).toBe(-32700);
   });
 

@@ -137,7 +137,7 @@ export interface SelftestCaseDef {
 export const SELFTEST_CASES: SelftestCaseDef[] = [];
 
 function define(group: string, name: string, fn: SelftestCaseDef["run"]): void {
-SELFTEST_CASES.push({ group, name, run: fn });
+  SELFTEST_CASES.push({ group, name, run: fn });
 }
 
 /* ---------- timeutil ---------- */

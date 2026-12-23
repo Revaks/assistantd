@@ -8,7 +8,7 @@ describe("the built-in selftest as runnable tests", () => {
 
   for (const def of SELFTEST_CASES) {
     it(`${def.group}: ${def.name}`, async () => {
-      await def.run(); // an assertion throws, which fails this test with its message
+      await def.run(); // утверждение бросает исключение — тест падает с его сообщением
     });
   }
 

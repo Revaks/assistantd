@@ -4,10 +4,10 @@ import { makeHarness } from "./harness";
 
 describe("snooze and the outbox", () => {
   it("drops the pending messages of the old generation and queues fresh ones for the new one", async () => {
-    const h = makeHarness(); // default policy: desktop on, telegram off
+    const h = makeHarness(); // политика по умолчанию: desktop включён, telegram выключен
     await h.store.migrate();
     const row = await h.reminders.add({ text: "созвон", in: "0s", actor: "user" });
-    await h.reminders.reconcileDue(); // fires right now: the notification is queued
+    await h.reminders.reconcileDue(); // срабатывает сразу: уведомление встаёт в очередь
     const fired = await h.store.listOutbox({ status: "pending" });
     expect(fired.map((m) => [m.reminderId, m.generation, m.channel])).toEqual([[row.id, 0, "desktop"]]);
 
@@ -15,7 +15,7 @@ describe("snooze and the outbox", () => {
     const snoozed = await h.reminders.snooze(row.id, 10, "user");
     expect(h.wakes()).toBe(wakesBefore + 1); // будит отправителя сама отмена, а не что-то прежнее
     expect(snoozed).toMatchObject({ status: "pending", snoozeCount: 1, generation: 1, misfire: false, notifiedAt: null });
-    expect(await h.store.listOutbox({ status: "pending" })).toEqual([]); // the old generation is gone before it goes out
+    expect(await h.store.listOutbox({ status: "pending" })).toEqual([]); // старая generation исчезает до отправки
 
     h.clock.advance(10 * 60_000);
     await h.reminders.reconcileDue();
@@ -31,11 +31,11 @@ describe("snooze and the outbox", () => {
     await h.store.migrate();
     const row = await h.reminders.add({ text: "чай", in: "0s", actor: "user" });
     await h.reminders.reconcileDue();
-    await h.outbox.processOnce(); // the message is sent
+    await h.outbox.processOnce(); // сообщение отправлено
     expect(await h.store.listOutbox({ status: "sent" })).toHaveLength(1);
 
     await h.reminders.snooze(row.id, 5, "user");
-    expect(await h.store.listOutbox({ status: "sent" })).toHaveLength(1); // sent rows stay
+    expect(await h.store.listOutbox({ status: "sent" })).toHaveLength(1); // отправленные записи остаются
     expect(await h.store.outboxCounts()).toMatchObject({ pending: 0, sent: 1 });
   });
 
@@ -45,7 +45,7 @@ describe("snooze and the outbox", () => {
     const row = await h.reminders.add({ text: "позвонить", in: "0s", actor: "user" });
     await h.reminders.reconcileDue();
     await h.reminders.snooze(row.id, 5, "user");
-    h.clock.advance(6 * 60_000 + 5_000); // more than the 60 s grace past the snoozed moment
+    h.clock.advance(6 * 60_000 + 5_000); // больше 60 с запаса после момента, на который отложено
     const res = await h.reminders.reconcileDue();
     expect(res).toEqual({ fired: 1, misfired: 1 });
     const after = await h.store.getReminder(row.id);

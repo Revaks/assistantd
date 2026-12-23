@@ -109,7 +109,7 @@ describe("policy validation (extra=forbid)", () => {
     expect(policy.desktop.enabled).toBe(false);
     expect(policy.retention.audit_days).toBe(30);
     expect(policy.retention.events_days).toBe(DEFAULT_POLICY.retention.events_days);
-    expect(DEFAULT_POLICY.desktop.enabled).toBe(true); // the defaults were not touched
+    expect(DEFAULT_POLICY.desktop.enabled).toBe(true); // значения по умолчанию не тронуты
   });
 });
 
