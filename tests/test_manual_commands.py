@@ -49,12 +49,17 @@ class Executor:
         self.outcome = ManualOutcome(exit_code=0, stdout="готово\n")
         self.gate = None
         self.started = asyncio.Event()
+        self.cancelled = False
 
     async def __call__(self, argv, *, timeout_seconds, max_output, grace_seconds):
         self.calls.append({"argv": list(argv), "timeout": timeout_seconds, "max_output": max_output})
         self.started.set()
         if self.gate is not None:
-            await self.gate.wait()
+            try:
+                await self.gate.wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
         return self.outcome
 
 
@@ -484,6 +489,44 @@ async def test_execution_start_revalidation_of_dry_run_sets_the_detail(tmp_path)
     assert (row.status, row.resolved_at) == (DENIED, T0)
     assert audit_rows(s)[-1] == ("user", "1", "manual.run_script", "backup", "denied", "dry_run")
     assert "dry_run" in texts(s)[-1]
+
+
+async def test_execution_start_revalidation_of_the_allowed_list(tmp_path):
+    s = build(tmp_path)
+    await send(s, 1, "/run backup")
+    posts = []
+    s.handler._spawn = lambda post: posts.append(post)
+    assert await send(s, 2, callback_data="manual:approve:1") is True
+    s.handler.allowed_user_ids.discard(1)
+    await posts[0]()
+    assert s.executor.calls == []
+    row = s.confirmations.get(1)
+    assert (row.status, row.resolved_at) == (DENIED, T0)
+    assert "пользователь больше не в allowlist" in texts(s)[-1]
+    assert audit_rows(s)[-1] == ("user", "1", "manual.run_script", "backup", "denied", "not_allowed")
+
+
+async def test_shutdown_cancels_a_running_command_and_leaves_the_confirmation_unfinished(tmp_path):
+    s = build(tmp_path, confirm=False)
+    s.executor.gate = asyncio.Event()
+    assert await send(s, 1, "/run backup") is True
+    await s.executor.started.wait()
+    await s.handler.shutdown()
+    assert s.executor.cancelled is True
+    assert s.handler._tasks == set()
+    await asyncio.wait_for(s.handler.wait_background(), 1.0)
+    assert texts(s) == ["⏳ Запускаю…"]
+    assert [r[4] for r in audit_rows(s)] == ["requested"]
+
+    s2 = build(tmp_path / "confirm")
+    await send(s2, 2, "/run backup")
+    s2.executor.gate = asyncio.Event()
+    assert await send(s2, 3, callback_data="manual:approve:1") is True
+    await s2.executor.started.wait()
+    await s2.handler.shutdown()
+    row = s2.confirmations.get(1)
+    assert (row.status, row.resolved_at) == (APPROVED, None)   # остаётся незавершённым: рестарт пометит interrupted
+    assert s2.executor.cancelled is True
 
 
 # --- results, secrets, recovery --------------------------------------------

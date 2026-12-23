@@ -143,5 +143,8 @@ def test_count_pending_for_user_and_prune_resolved(tmp_path):
     d = make(repo)
     repo.claim(d, APPROVED, now=T0)
     repo.finish(d, now=T0)
+    # свежие завершённые не трогаются, пока не старше cutoff
+    assert repo.prune_resolved(before=T0 - timedelta(days=1)) == 0
+    assert repo.get(d) is not None
     assert repo.prune_resolved(before=old) == 2   # a (denied) and d (approved, resolved)
     assert repo.get(b) is not None and repo.get(c) is not None and repo.get(d) is None

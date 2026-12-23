@@ -1515,3 +1515,47 @@ async def test_watchdog_expires_overdue_manual_confirmations(tmp_path, fake_tele
         assert audits == [("manual.run_script", "expired", "expired")]
     finally:
         await stopped(d)
+
+
+async def test_stopping_the_daemon_cancels_a_running_manual_command(tmp_path, fake_telegram):
+    from assistantd.manual_run import ManualRunner
+
+    class Holding:
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.cancelled = False
+
+        async def __call__(self, argv, *, timeout_seconds, max_output, grace_seconds):
+            self.started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled = True
+                raise
+
+    p = telegram_paths(tmp_path)
+    write_policy(p, TELEGRAM_POLICY + "  manual:\n    confirm: false\n"
+                 "scripts:\n  backup:\n    path: scripts/backup.sh\n")
+    (p.config_dir / "scripts").mkdir(parents=True)
+    script = p.config_dir / "scripts" / "backup.sh"
+    script.write_text("#!/bin/sh\nexit 0\n")
+    os.chmod(script, 0o755)
+    holder = {}
+    executor = Holding()
+    runner = ManualRunner(config_dir=p.config_dir, policy_provider=lambda: holder["d"]._snapshot.policy,
+                          home=tmp_path, execute=executor)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None, manual_runner=runner)
+    holder["d"] = d
+    await d.start()
+    try:
+        handler = fake_telegram.made[-1].handler
+        assert await handler.handle_update(update_id=1, user_id=1, chat_id=1, chat_type="private",
+                                           text="/run backup") is True
+        await executor.started.wait()
+        await asyncio.wait_for(d.stop(), 5.0)
+        assert executor.cancelled is True
+        assert handler._tasks == set()
+        assert db_rows(p, "SELECT action, result FROM audit_log WHERE action LIKE 'manual.%'") == [
+            ("manual.run_script", "requested")]
+    finally:
+        await stopped(d)
