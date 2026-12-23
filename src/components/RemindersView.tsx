@@ -172,7 +172,11 @@ export function RemindersView() {
         {visible.length === 0 ? (
           <EmptyState
             title="Напоминаний нет"
-            hint="Создайте через форму выше или на вкладке «Система» нажмите «симулировать просроченные»"
+            hint={
+              status?.mode === "daemon"
+                ? "Создайте через форму выше — напоминание попадёт в Python-демон"
+                : "Создайте через форму выше или на вкладке «Система» нажмите «симулировать просроченные»"
+            }
           />
         ) : (
           <div className="space-y-2">
@@ -192,7 +196,7 @@ function ReminderRow({ row, now, busy }: { row: Reminder; now: number; busy: boo
   const dueMs = new Date(row.dueAt).getTime();
   const delta = dueMs - now;
   const active = row.status === "pending" || row.status === "notified";
-  const snoozeOptions = status?.mode === "daemon" ? [5, 15] : [1, 5, 15];
+  const snoozeOptions = [1, 5, 15]; // Python-демон принимает минуты 1..10080, встроенное ядро — 1..1440
 
   return (
     <div
@@ -207,7 +211,7 @@ function ReminderRow({ row, now, busy }: { row: Reminder; now: number; busy: boo
             <Badge tone={meta.tone}>{meta.label}</Badge>
             {row.misfire && <Badge tone="warn">misfire</Badge>}
             {row.snoozeCount > 0 && <Badge tone="muted">snooze ×{row.snoozeCount}</Badge>}
-            <Badge tone="muted">gen {row.generation}</Badge>
+            {status?.mode !== "daemon" && <Badge tone="muted">gen {row.generation}</Badge>}
           </div>
           <p className="mt-1.5 whitespace-pre-wrap break-words text-sm text-mist-200">{row.text}</p>
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-mist-500">

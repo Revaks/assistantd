@@ -61,7 +61,8 @@ export async function socketCall(
       try {
         const parsed = JSON.parse(line) as { result?: unknown; error?: { code: number; message: string } };
         if (parsed.error) {
-          reject(new RpcError(parsed.error.code ?? RPC_CODES.INTERNAL_ERROR, parsed.error.message));
+          // daemon_reply: ошибка пришла от Python-демона (адаптер daemon.ts отличит её от транспортной)
+          reject(new RpcError(parsed.error.code ?? RPC_CODES.INTERNAL_ERROR, parsed.error.message, { daemon_reply: true }));
           return;
         }
         resolve(parsed.result ?? null);

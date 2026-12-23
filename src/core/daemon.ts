@@ -19,11 +19,13 @@ export type DaemonTransport = "http" | "socket";
 
 export interface DaemonEndpoint {
   transport: DaemonTransport;
-  /** Базовый URL демона (`http://127.0.0.1:8787`) либо полный (`.../rpc`). */
+  /** Нормализованный URL демона (`http://127.0.0.1:8787/rpc`) без credentials/query. */
   url: string | null;
   token: string | null;
   socketPath: string | null;
   reachable: boolean | null;
+  /** Почему транспорт не настроен (некорректный URL/токен), без значения env. */
+  error?: string | null;
 }
 
 export interface DaemonRequest {
@@ -61,12 +63,11 @@ export function rpcEndpointUrl(baseUrl: string): string | null {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
   if (!parsed.hostname) return null;
   if (parsed.username || parsed.password) return null; // токен только в заголовке, не в URL
+  if (parsed.search || parsed.hash) return null;       // секреты в query/fragment не принимаются
   const path = parsed.pathname.replace(/\/+$/, "");
   if (path === "") parsed.pathname = "/rpc";
   else if (path.endsWith("/rpc")) parsed.pathname = path;
   else return null;
-  parsed.search = "";
-  parsed.hash = "";
   return parsed.toString();
 }
 
@@ -110,7 +111,7 @@ export async function httpRpcCall(
   if (!endpoint) {
     throw new RpcError(
       RPC_CODES.UNAVAILABLE,
-      "ASSISTANTD_RPC_URL должен быть http(s)-URL демона, например http://127.0.0.1:8787",
+      "ASSISTANTD_RPC_URL должен быть http(s)-URL демона без credentials и query, например http://127.0.0.1:8787",
     );
   }
   const controller = new AbortController();
@@ -136,8 +137,11 @@ export async function httpRpcCall(
     if (controller.signal.aborted) {
       throw new RpcError(RPC_CODES.UNAVAILABLE, `HTTP API демона не ответил за ${timeoutMs} мс`);
     }
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new RpcError(RPC_CODES.UNAVAILABLE, `HTTP API демона недоступен: ${reason}`);
+    // err.message у fetch может цитировать значение заголовка (то есть токен) и тело —
+    // клиенту уходит только безопасный код причины (ECONNREFUSED и т.п.).
+    const cause = (err as { cause?: { code?: unknown } })?.cause?.code;
+    const reason = typeof cause === "string" ? ` (${cause})` : "";
+    throw new RpcError(RPC_CODES.UNAVAILABLE, `HTTP API демона недоступен${reason}`);
   } finally {
     clearTimeout(timer);
   }
@@ -146,11 +150,9 @@ export async function httpRpcCall(
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
-  } catch (err) {
-    throw new RpcError(
-      RPC_CODES.INTERNAL_ERROR,
-      `некорректный ответ демона: ${(err as Error).message}`,
-    );
+  } catch {
+    // текст ошибки JSON.parse цитирует тело ответа — клиенту оно не нужно
+    throw new RpcError(RPC_CODES.INTERNAL_ERROR, "некорректный ответ демона: не JSON");
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new RpcError(RPC_CODES.INTERNAL_ERROR, "некорректный ответ демона: ожидался объект JSON-RPC");
@@ -160,7 +162,8 @@ export async function httpRpcCall(
     const code = typeof envelope.error.code === "number" ? envelope.error.code : RPC_CODES.INTERNAL_ERROR;
     const message =
       typeof envelope.error.message === "string" ? envelope.error.message : "ошибка демона";
-    throw new RpcError(code, message);
+    // daemon_reply: ошибка пришла от Python-демона (а не от нашего HTTP-клиента)
+    throw new RpcError(code, message, { daemon_reply: true });
   }
   return envelope.result ?? null;
 }
@@ -190,6 +193,20 @@ export async function httpRpcAvailable(baseUrl: string, timeoutMs = 1500): Promi
 }
 
 /** Параметры панели → параметры Python-демона (строгие модели, extra=forbid). */
+/** Целое из числа или десятичной строки — как `needId`/`paramNumber` встроенного ядра. */
+function integerFrom(value: unknown, name: string): number {
+  const num = typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : NaN;
+  if (!Number.isInteger(num)) throw new RpcError(RPC_CODES.INVALID_PARAMS, `${name}: целое число`);
+  return num;
+}
+
+function reminderId(value: unknown): number {
+  const id = integerFrom(value, "id");
+  if (id <= 0) throw new RpcError(RPC_CODES.INVALID_PARAMS, "id: положительное целое");
+  return id;
+}
+
+/** Параметры панели → параметры Python-демона (строгие модели, extra=forbid). */
 export function adaptDaemonParams(
   method: string,
   params: Record<string, unknown>,
@@ -197,28 +214,43 @@ export function adaptDaemonParams(
   if (!KNOWN_METHODS.has(method)) throw unsupportedMethod(method);
   switch (method) {
     case "reminders.add": {
+      for (const key of ["at", "in", "after"]) {
+        const value = params[key];
+        if (value !== undefined && value !== null && typeof value !== "string") {
+          throw new RpcError(RPC_CODES.INVALID_PARAMS, `${key}: строка`);
+        }
+      }
       const out: Record<string, unknown> = { text: params.text };
       const at = typeof params.at === "string" ? params.at : null;
       const inRaw =
         typeof params.in === "string" ? params.in : typeof params.after === "string" ? params.after : null;
-      if (at !== null) out.at = at;
+      if (at !== null) {
+        const due = Date.parse(at);
+        // Встроенное ядро отклоняет прошедшее время; Python-демон сам этого не делает.
+        if (Number.isFinite(due) && due < Date.now()) {
+          throw new RpcError(RPC_CODES.INVALID_PARAMS, "at: время срабатывания не в прошлом");
+        }
+        out.at = at;
+      }
       if (inRaw !== null) out.in = inRaw;
       return out;
     }
     case "reminders.list": {
-      const out: Record<string, unknown> = {};
       const status = params.status;
+      if (status === undefined || status === null || status === "all") return {};
       if (status === "pending" || status === "notified" || status === "done" || status === "cancelled") {
-        out.status = status;
+        return { status };
       }
       // limit и search Python-демон не принимает: limit режем после ответа, search фильтруем локально
-      return out;
+      throw new RpcError(RPC_CODES.INVALID_PARAMS, "status: pending | notified | done | cancelled | all");
     }
     case "reminders.done":
     case "reminders.cancel":
-      return { id: params.id };
-    case "reminders.snooze":
-      return { id: params.id, minutes: params.minutes };
+      return { id: reminderId(params.id) };
+    case "reminders.snooze": {
+      const rawMinutes = params.minutes ?? params.after ?? 5;
+      return { id: reminderId(params.id), minutes: integerFrom(rawMinutes, "minutes") };
+    }
     case "system.status":
     case "doctor":
     case "config.reload":
@@ -333,9 +365,10 @@ export function adaptDaemonStatus(
       env_required: Boolean(process.env.ASSISTANTD_WEB_TOKEN),
     },
     rpc: {
-      url: endpoint.url,
-      reachable,
-      token_configured: Boolean(endpoint.token),
+      url: endpoint.transport === "http" ? endpoint.url : null,
+      reachable: endpoint.transport === "http" ? reachable : null,
+      token_configured: endpoint.transport === "http" ? Boolean(endpoint.token) : false,
+      error: endpoint.error ?? null,
     },
     faults: { desktop: false, telegram: false },
   };
@@ -351,7 +384,20 @@ export function daemonFallbackStatus(endpoint: DaemonEndpoint, error: string): S
       note: `Python-демон недоступен: ${error}`,
     },
     socket: { ...base.socket, reachable: endpoint.socketPath ? false : null },
-    rpc: { ...base.rpc, reachable: false },
+    rpc: { ...base.rpc, reachable: endpoint.transport === "http" ? false : null },
+  };
+}
+
+/** Снимок режима демона до проверки ASSISTANTD_WEB_TOKEN: только транспорт, без данных демона (fail-closed). */
+export function daemonLockedStatus(endpoint: DaemonEndpoint): StatusSnapshot {
+  const base = adaptDaemonStatus({}, endpoint);
+  return {
+    ...base,
+    worker: "locked",
+    storage: {
+      ...base.storage,
+      note: "режим демона: введите ASSISTANTD_WEB_TOKEN в разделе «Конфиг», чтобы увидеть состояние демона",
+    },
   };
 }
 
@@ -403,6 +449,30 @@ function adaptDaemonResult(
   }
 }
 
+function isDaemonReply(err: unknown): err is RpcError {
+  return (
+    err instanceof RpcError &&
+    typeof err.data === "object" &&
+    err.data !== null &&
+    (err.data as { daemon_reply?: unknown }).daemon_reply === true
+  );
+}
+
+/**
+ * Коды Python-демона и стенда различаются для -32002/-32003: у Python это
+ * APP_ERR_INVALID_STATE и APP_ERR_CONFIG. Код сохраняем, но даём панели
+ * правильную подпись (data.label) и не тащим служебную метку наружу.
+ */
+function fromDaemonReply(method: string, err: RpcError): RpcError {
+  if (err.code === -32002 && (method === "reminders.done" || method === "reminders.snooze" || method === "reminders.cancel")) {
+    return new RpcError(err.code, err.message, { label: "INVALID_STATE" });
+  }
+  if (err.code === -32003 && method === "config.reload") {
+    return new RpcError(err.code, err.message, { label: "CONFIG_ERROR" });
+  }
+  return new RpcError(err.code, err.message);
+}
+
 /** Один вызов Python-демона через выбранный транспорт, с адаптацией параметров и ответа. */
 export async function daemonCall(
   endpoint: DaemonEndpoint,
@@ -413,12 +483,18 @@ export async function daemonCall(
   const adapted = adaptDaemonParams(method, request.params ?? {});
   const outgoing: DaemonRequest = { ...request, params: adapted };
   let result: unknown;
-  if (endpoint.transport === "http") {
-    if (!endpoint.url) throw new RpcError(RPC_CODES.UNAVAILABLE, "ASSISTANTD_RPC_URL не задан");
-    result = await httpRpcCall(endpoint.url, endpoint.token, outgoing);
-  } else {
-    if (!endpoint.socketPath) throw new RpcError(RPC_CODES.UNAVAILABLE, "ASSISTANTD_SOCKET не задан");
-    result = await socketCall(endpoint.socketPath, outgoing);
+  try {
+    if (endpoint.transport === "http") {
+      if (endpoint.error) throw new RpcError(RPC_CODES.UNAVAILABLE, endpoint.error);
+      if (!endpoint.url) throw new RpcError(RPC_CODES.UNAVAILABLE, "ASSISTANTD_RPC_URL не задан");
+      result = await httpRpcCall(endpoint.url, endpoint.token, outgoing);
+    } else {
+      if (!endpoint.socketPath) throw new RpcError(RPC_CODES.UNAVAILABLE, "ASSISTANTD_SOCKET не задан");
+      result = await socketCall(endpoint.socketPath, outgoing);
+    }
+  } catch (err) {
+    if (isDaemonReply(err)) throw fromDaemonReply(method, err);
+    throw err;
   }
   return adaptDaemonResult(method, result, request.params ?? {}, endpoint, now);
 }

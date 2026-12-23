@@ -2,7 +2,6 @@ import { headers } from "next/headers";
 import { getEngine } from "@/core/engine";
 import { Panel } from "@/components/Panel";
 import { EXPECTED_TABLES } from "@/core/types";
-import { daemonStatus } from "@/core/daemon";
 import { isDbConfigured } from "@/db";
 import { isPanelPeerAllowed, PEER_IP_HEADER } from "@/lib/peer";
 import type { Bootstrap, StatusSnapshot } from "@/lib/panel";
@@ -40,7 +39,7 @@ function fallbackStatus(note: string): StatusSnapshot {
       auth_window_seconds: 300,
     },
     socket: { path: null, reachable: null, env_required: false },
-    rpc: { url: null, reachable: null, token_configured: false },
+    rpc: { url: null, reachable: null, token_configured: false, error: null },
     faults: { desktop: false, telegram: false },
   };
 }
@@ -65,12 +64,12 @@ export default async function Page() {
   try {
     const engine = await getEngine();
     if (engine.mode === "daemon") {
-      // В режиме демона состояние — у Python-демона; список напоминаний клиент
-      // получает через /api/control уже с ASSISTANTD_WEB_TOKEN (как и раньше).
-      const endpoint = engine.daemonEndpoint();
+      // В режиме демона состояние — у Python-демона; SSR без web-токена получает
+      // только транспортные метаданные (fail-closed), а списки клиент запрашивает
+      // через /api/control с ASSISTANTD_WEB_TOKEN.
       bootstrap = {
         ...bootstrap,
-        status: endpoint ? await daemonStatus(endpoint) : fallbackStatus("режим демона без транспорта"),
+        status: (await engine.panelStatus(null)) as StatusSnapshot,
       };
     } else {
       const ctx = { transport: "internal", actor: "panel", actorId: "ssr", remote: false } as const;

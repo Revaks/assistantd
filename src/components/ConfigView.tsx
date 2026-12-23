@@ -17,7 +17,7 @@ export function ConfigView() {
   const rpcReachable = status?.rpc?.reachable ?? null;
 
   useEffect(() => {
-    if (loaded) return;
+    if (loaded || daemon) return;
     void (async () => {
       const res = await call<{ policy: PolicyConfig; defaults: PolicyConfig; error: string | null }>(
         "config.get",
@@ -29,7 +29,7 @@ export function ConfigView() {
         setLoaded(true);
       }
     })();
-  }, [call, loaded]);
+  }, [call, daemon, loaded]);
 
   const apply = async (): Promise<void> => {
     let doc: unknown;
@@ -50,7 +50,13 @@ export function ConfigView() {
 
   const reload = async (): Promise<void> => {
     const res = await act("config:reload", "config.reload", {});
-    if (res) pushToast("перезагружено из сохранённого документа", "ok", "policy");
+    if (res) {
+      pushToast(
+        daemon ? "policy.yaml демона перезагружен" : "перезагружено из сохранённого документа",
+        "ok",
+        "policy",
+      );
+    }
   };
 
   const resetDefaults = async (): Promise<void> => {
@@ -72,6 +78,27 @@ export function ConfigView() {
         <Stat label="лимит текста" value={status?.channels.effective_text_limit ?? 4096} hint="политика reminders.text_limit" />
       </div>
 
+      {daemon ? (
+        <Card
+          title="policy.yaml демона"
+          subtitle="в режиме демона панель не редактирует policy: config.get/config.apply недоступны, доступен config.reload"
+          actions={
+            <Btn size="sm" variant="primary" loading={Boolean(busy["config:reload"])} onClick={() => void reload()}>
+              Перезагрузить policy.yaml
+            </Btn>
+          }
+        >
+          <div className="space-y-2 text-[13px] text-mist-300">
+            <p>
+              hash: <Mono>{status?.config.hash || "—"}</Mono>
+            </p>
+            <p className="text-mist-500">
+              Правьте policy.yaml в каталоге конфигурации Python-демона и нажимайте «Перезагрузить»: при ошибке
+              демон оставит last-known-good конфиг и пришлёт критический алерт.
+            </p>
+          </div>
+        </Card>
+      ) : (
       <Card
         title="policy (YAML-модель в JSON)"
         subtitle="валидация whole-document с extra=forbid; при ошибке остаётся предыдущий конфиг и уходит critical-алерт с дедупликацией по хэшу ошибки"
@@ -109,6 +136,7 @@ export function ConfigView() {
           </p>
         </div>
       </Card>
+      )}
 
       <Card
         title="Режим демона"

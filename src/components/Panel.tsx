@@ -86,6 +86,8 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
 
   const webTokenRef = useRef<string | null>(null);
+  const daemonRef = useRef(false);
+  const hadToken = useRef(false);
   const refreshInFlight = useRef(false);
   const refreshQueued = useRef(false);
   const toastId = useRef(0);
@@ -94,6 +96,10 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
   useEffect(() => {
     webTokenRef.current = webToken;
   }, [webToken]);
+
+  useEffect(() => {
+    daemonRef.current = status?.mode === "daemon";
+  }, [status?.mode]);
 
   useEffect(() => queue.current.onDepthChange(setQueueSize), []);
 
@@ -123,13 +129,25 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
     }
     refreshInFlight.current = true;
     try {
+      const token = webTokenRef.current;
+      const daemon = daemonRef.current;
+      // статус в daemon-режиме отдаётся только с проверенным web-токеном (GET проверяет его так же)
+      const headers: Record<string, string> = token ? { "x-assistantd-token": token } : {};
+      const authed = !daemon || Boolean(token);
       const [statusData, rem, out, aud] = await Promise.all([
-        fetch("/api/control", { credentials: "same-origin" })
+        fetch("/api/control", { credentials: "same-origin", headers })
           .then((r) => (r.ok ? (r.json() as Promise<StatusSnapshot>) : null))
           .catch(() => null),
-        rpcCall<Reminder[]>("reminders.list", { status: "all", limit: 60 }, webTokenRef.current).catch(() => null),
-        rpcCall<OutboxRow[]>("outbox.list", { status: "all", limit: 60 }, webTokenRef.current).catch(() => null),
-        rpcCall<AuditRow[]>("audit.list", { limit: 80 }, webTokenRef.current).catch(() => null),
+        authed
+          ? rpcCall<Reminder[]>("reminders.list", { status: "all", limit: 60 }, token).catch(() => null)
+          : Promise.resolve(null),
+        // outbox.list/audit.list Python-демон не отдаёт — не шлём заведомо -32601 каждые 5 с
+        authed && !daemon
+          ? rpcCall<OutboxRow[]>("outbox.list", { status: "all", limit: 60 }, token).catch(() => null)
+          : Promise.resolve(null),
+        authed && !daemon
+          ? rpcCall<AuditRow[]>("audit.list", { limit: 80 }, token).catch(() => null)
+          : Promise.resolve(null),
       ]);
       if (statusData) setStatus(statusData);
       if (rem) setReminders(rem);
@@ -148,9 +166,22 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
     loadSnapshotRef.current = loadSnapshot;
   }, [loadSnapshot]);
 
-  // В режиме демона вызовы панели требуют ASSISTANTD_WEB_TOKEN: как только его ввели, подтягиваем данные.
+  // В режиме демона вызовы панели требуют ASSISTANTD_WEB_TOKEN: как только его ввели
+  // (целиком, а не по символам при наборе — debounce), подтягиваем данные; при очистке — стираем их.
   useEffect(() => {
-    if (webToken) void loadSnapshotRef.current();
+    if (!webToken) {
+      if (hadToken.current && daemonRef.current) {
+        setReminders([]);
+        setOutbox([]);
+        setAudit([]);
+      }
+      hadToken.current = false;
+      return;
+    }
+    hadToken.current = true;
+    if (webToken.length < 32) return;
+    const t = setTimeout(() => void loadSnapshotRef.current(), 400);
+    return () => clearTimeout(t);
   }, [webToken]);
 
   const refresh = useCallback(() => {
@@ -353,8 +384,18 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
 
             <div className="min-w-0 space-y-4">
               {tab === "reminders" && <RemindersView />}
-              {tab === "outbox" && <OutboxView />}
-              {tab === "audit" && <AuditView />}
+              {tab === "outbox" &&
+                (status?.mode === "daemon" ? (
+                  <DaemonSectionNotice title="Исходящие" methods="outbox.list, outbox.retry" />
+                ) : (
+                  <OutboxView />
+                ))}
+              {tab === "audit" &&
+                (status?.mode === "daemon" ? (
+                  <DaemonSectionNotice title="Журнал" methods="audit.list" />
+                ) : (
+                  <AuditView />
+                ))}
               {tab === "system" && <SystemView />}
               {tab === "config" && <ConfigView />}
             </div>
@@ -363,6 +404,18 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
         <Toasts />
       </div>
     </PanelContext.Provider>
+  );
+}
+
+function DaemonSectionNotice({ title, methods }: { title: string; methods: string }) {
+  return (
+    <div className="rounded-lg border border-dashed border-ink-600 px-4 py-10 text-center">
+      <p className="text-sm text-mist-300">Раздел «{title}» в режиме демона недоступен</p>
+      <p className="mt-1 text-xs text-mist-500">
+        Python-демон пока не отдаёт {methods}; доступны reminders.*, system.status, doctor, config.reload — см.
+        docs/STAGE1-WEB-STATUS.md.
+      </p>
+    </div>
   );
 }
 

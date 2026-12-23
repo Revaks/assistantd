@@ -1,7 +1,6 @@
 import { ensureSession } from "@/lib/session";
 import { getEngine } from "@/core/engine";
 import { dispatchRpc, readBody } from "@/core/dispatch";
-import { daemonStatus } from "@/core/daemon";
 import { consume } from "@/lib/rateLimit";
 import { isPanelPeerAllowed, requestPeerIp } from "@/lib/peer";
 
@@ -64,13 +63,12 @@ export async function GET(request: Request): Promise<Response> {
   }
   const { sessionId } = await ensureSession();
   const engine = await getEngine();
-  // В режиме демона статус (counts/version/channels) берётся у самого Python-демона:
+  // В режиме демона состояние отдаётся только после проверки ASSISTANTD_WEB_TOKEN
+  // (fail-closed: до входа токена — транспортные метаданные без данных демона);
   // встроенное хранилище TS-ядра в этом режиме пустое.
   const status =
     engine.mode === "daemon"
-      ? engine.daemonEndpoint()
-        ? await daemonStatus(engine.daemonEndpoint()!)
-        : await engine.status()
+      ? await engine.panelStatus(request.headers.get("x-assistantd-token"))
       : await engine.status();
   return Response.json({ ...(status as unknown as Record<string, unknown>), session_id: sessionId });
 }

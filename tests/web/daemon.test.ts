@@ -9,6 +9,8 @@ import { dispatchRpc } from "@/core/dispatch";
 import { getEngine, resetEngineForTests } from "@/core/engine";
 import { daemonStatus, httpRpcCall, rpcEndpointUrl } from "@/core/daemon";
 import { RPC_CODES } from "@/lib/rpc";
+import { PanelRpcError } from "@/lib/panel";
+import { GET as healthGET } from "@/app/api/health/route";
 import type { JsonRpcResponse, RpcContext } from "@/lib/rpc";
 
 const TOKEN = "rpc-token-for-tests-0123456789abcdef";
@@ -35,6 +37,8 @@ const PYTHON_STATUS = {
 /** Локальный двойник Python-демона: POST /rpc, bearer-токен, OPTIONS → 405. */
 class FakeDaemon {
   calls: Array<{ id: unknown; method: string; params: Params; authorization: string }> = [];
+  /** Любые HTTP-запросы, включая OPTIONS и редиректы (для проверки, что редирект не выполнен). */
+  hits = 0;
   override: ((id: unknown, method: string, params: Params) => Reply | undefined) | null = null;
   force: Reply | null = null;
   hang = false;
@@ -62,6 +66,7 @@ class FakeDaemon {
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    this.hits += 1;
     if (req.method !== "POST") {
       res.writeHead(405).end();
       return;
@@ -173,16 +178,18 @@ describe("daemon mode over HTTP JSON-RPC", () => {
   });
 
   it("turns the engine to daemon mode on ASSISTANTD_RPC_URL and prefers it over the socket", async () => {
+    vi.stubEnv("ASSISTANTD_SOCKET", "/nonexistent/assistantd/control.sock");
     const engine = await getEngine();
     expect(engine.mode).toBe("daemon");
     expect(engine.storageKind).toBe("memory");
+    expect(engine.socketPath).toBeNull(); // сокет не используется, когда задан ASSISTANTD_RPC_URL
     const endpoint = engine.daemonEndpoint();
     expect(endpoint?.transport).toBe("http");
-    expect(endpoint?.url).toBe(daemon.url);
+    expect(endpoint?.url).toBe(`${daemon.url}/rpc`);
     expect(endpoint?.reachable).toBe(true); // OPTIONS-проба: сервер ответил 405, аутентификация не тратилась
     expect(daemon.calls).toHaveLength(0);
     const status = await engine.status();
-    expect((status.rpc as { url: string }).url).toBe(daemon.url);
+    expect((status.rpc as { url: string }).url).toBe(`${daemon.url}/rpc`);
   });
 
   it("refuses a panel call without the web token before asking the daemon", async () => {
@@ -229,8 +236,8 @@ describe("daemon mode over HTTP JSON-RPC", () => {
     expect(daemon.calls[0]).toMatchObject({ method: "reminders.add", params: { text: "чай", in: "5m" } });
     expect(added.result).toMatchObject({ id: 10, text: "чай", dueAt: "2026-12-24T12:00:00.000Z", createdBy: "user" });
 
-    single((await panelCall("reminders.add", { text: "кофе", at: "2026-12-24T12:00:00Z" })).body);
-    expect(daemon.calls[1]).toMatchObject({ method: "reminders.add", params: { text: "кофе", at: "2026-12-24T12:00:00Z" } });
+    single((await panelCall("reminders.add", { text: "кофе", at: "2999-01-01T00:00:00Z" })).body);
+    expect(daemon.calls[1]).toMatchObject({ method: "reminders.add", params: { text: "кофе", at: "2999-01-01T00:00:00Z" } });
   });
 
   it("reminders done, snooze and cancel pass only id and minutes", async () => {
@@ -262,7 +269,7 @@ describe("daemon mode over HTTP JSON-RPC", () => {
       config: { hash: "abc123", error: null },
       http: { enabled: true, bind: "127.0.0.1", port: Number(new URL(daemon.url).port) },
       socket: { path: null, reachable: null, env_required: true },
-      rpc: { url: daemon.url, reachable: true, token_configured: true },
+      rpc: { url: `${daemon.url}/rpc`, reachable: true, token_configured: true, error: null },
       faults: { desktop: false, telegram: false },
     });
     expect(typeof status.started_at).toBe("string");
@@ -317,6 +324,181 @@ describe("daemon mode over HTTP JSON-RPC", () => {
     expect(daemon.calls).toHaveLength(0);
   });
 
+  it("panelStatus is fail-closed: without a valid web token the daemon is not asked", async () => {
+    const engine = await getEngine();
+    const locked = await engine.panelStatus(null);
+    expect(locked.mode).toBe("daemon");
+    expect(locked.worker).toBe("locked");
+    expect(locked.counts.reminders.total).toBe(0);
+    expect(locked.config.hash).toBe("");
+    expect(locked.storage.note).toContain("ASSISTANTD_WEB_TOKEN");
+    expect(locked.rpc.url).toBe(`${daemon.url}/rpc`);
+    expect(daemon.calls).toHaveLength(0);
+
+    const wrong = await engine.panelStatus("short");
+    expect(wrong.worker).toBe("locked");
+    expect(daemon.calls).toHaveLength(0);
+
+    const okStatus = await engine.panelStatus(WEB_TOKEN);
+    expect(okStatus.worker).toBe("python-daemon");
+    expect(okStatus.counts.reminders.pending).toBe(2);
+    expect(daemon.calls).toHaveLength(1);
+  });
+
+  it("panelStatus stays locked when ASSISTANTD_WEB_TOKEN is missing or too short", async () => {
+    await resetEngineForTests();
+    vi.stubEnv("ASSISTANTD_WEB_TOKEN", "too-short");
+    const engine = await getEngine();
+    expect(engine.verifyWebToken("too-short")).toBe(false);
+    const status = await engine.panelStatus("too-short");
+    expect(status.worker).toBe("locked");
+    expect(daemon.calls).toHaveLength(0);
+    // POST без валидного секрета на сервере — 401, даже если клиент прислал тот же короткий токен
+    const res = await panelCall("system.status", {}, { webToken: "too-short" });
+    expect(res.status).toBe(401);
+    expect(single(res.body).error?.code).toBe(RPC_CODES.POLICY_DENIED);
+    expect(daemon.calls).toHaveLength(0);
+
+    vi.stubEnv("ASSISTANTD_WEB_TOKEN", "");
+    const unset = await engine.panelStatus(WEB_TOKEN);
+    expect(unset.worker).toBe("locked");
+    expect((await panelCall("system.status", {}, { webToken: WEB_TOKEN })).status).toBe(401);
+    expect(daemon.calls).toHaveLength(0);
+  });
+
+  it("a bad ASSISTANTD_RPC_URL with credentials or query never reaches status or health", async () => {
+    for (const bad of ["http://user:supersecret@127.0.0.1:8787", "http://127.0.0.1:8787?token=supersecret"]) {
+      await resetEngineForTests();
+      vi.stubEnv("ASSISTANTD_RPC_URL", bad);
+      const engine = await getEngine();
+      expect(engine.mode).toBe("daemon");
+      expect(engine.daemonEndpoint()?.url).toBeNull();
+      const status = await engine.status();
+      expect(status.rpc).toMatchObject({ url: null, token_configured: true, error: expect.stringContaining("ASSISTANTD_RPC_URL") });
+      const doctor = await engine.doctor();
+      const check = doctor.find((c) => c.name === "http_jsonrpc");
+      expect(check?.ok).toBe(false);
+      expect(JSON.stringify(status)).not.toContain("supersecret");
+      expect(JSON.stringify(doctor)).not.toContain("supersecret");
+      const healthText = await (await healthGET()).text();
+      expect(healthText).not.toContain("supersecret");
+
+      const res = single((await panelCall("reminders.list", { status: "all" })).body);
+      expect(res.error?.code).toBe(RPC_CODES.UNAVAILABLE);
+      expect(res.error?.message).toContain("ASSISTANTD_RPC_URL");
+      expect(res.error?.message).not.toContain("supersecret");
+      expect(daemon.calls).toHaveLength(0);
+    }
+  });
+
+  it("a token with control characters is refused without echoing it", async () => {
+    await resetEngineForTests();
+    vi.stubEnv("ASSISTANTD_RPC_TOKEN", "abc\r\nX-Bad: 1");
+    const engine = await getEngine();
+    const status = await engine.status();
+    expect(status.rpc).toMatchObject({ token_configured: false, error: expect.stringContaining("ASSISTANTD_RPC_TOKEN") });
+    expect(JSON.stringify(status)).not.toContain("X-Bad");
+    const res = single((await panelCall("reminders.list", { status: "all" })).body);
+    expect(res.error?.code).toBe(RPC_CODES.UNAVAILABLE);
+    expect(res.error?.message).not.toContain("X-Bad");
+  });
+
+  it("a past at is refused like in the embedded core", async () => {
+    const res = single((await panelCall("reminders.add", { text: "вчера", at: "2020-01-01T00:00:00Z" })).body);
+    expect(res.error?.code).toBe(RPC_CODES.INVALID_PARAMS);
+    expect(res.error?.message).toContain("не в прошлом");
+    expect(daemon.calls).toHaveLength(0);
+  });
+
+  it("strict parameter types are normalized or refused before the daemon is asked", async () => {
+    const done = single((await panelCall("reminders.done", { id: "1" })).body);
+    expect(done.error).toBeUndefined();
+    expect(daemon.calls[0]).toMatchObject({ method: "reminders.done", params: { id: 1 } });
+
+    const snoozed = single((await panelCall("reminders.snooze", { id: "2", after: 7 })).body);
+    expect(snoozed.error).toBeUndefined();
+    expect(daemon.calls[1]).toMatchObject({ method: "reminders.snooze", params: { id: 2, minutes: 7 } });
+
+    const stringMinutes = single((await panelCall("reminders.snooze", { id: 2, minutes: "15" })).body);
+    expect(stringMinutes.error).toBeUndefined();
+    expect(daemon.calls[2]).toMatchObject({ method: "reminders.snooze", params: { id: 2, minutes: 15 } });
+
+    const before = daemon.calls.length;
+    for (const [method, params] of [
+      ["reminders.done", { id: 1.5 }],
+      ["reminders.done", {}],
+      ["reminders.done", { id: -1 }],
+      ["reminders.snooze", { id: 2, minutes: 1.5 }],
+      ["reminders.list", { status: "bogus" }],
+    ] as Array<[string, Params]>) {
+      const res = single((await panelCall(method, params)).body);
+      expect(res.error?.code).toBe(RPC_CODES.INVALID_PARAMS);
+    }
+    expect(daemon.calls.length).toBe(before);
+  });
+
+  it("maps Python app error codes to panel labels", async () => {
+    daemon.override = () => ({
+      body: { jsonrpc: "2.0", id: 1, error: { code: -32002, message: "напоминание уже выполнено" } },
+    });
+    const invalidState = single((await panelCall("reminders.done", { id: 1 })).body);
+    expect(invalidState.error).toEqual({ code: -32002, message: "напоминание уже выполнено", data: { label: "INVALID_STATE" } });
+
+    daemon.override = () => ({
+      body: { jsonrpc: "2.0", id: 1, error: { code: -32003, message: "policy.yaml: bad" } },
+    });
+    const configError = single((await panelCall("config.reload")).body);
+    expect(configError.error).toEqual({ code: -32003, message: "policy.yaml: bad", data: { label: "CONFIG_ERROR" } });
+
+    // HTTP-статус 401 от нашего клиента — это POLICY_DENIED, а не INVALID_STATE
+    daemon.override = null;
+    daemon.force = { status: 401, body: { error: "unauthorized" } };
+    const unauthorized = single((await panelCall("reminders.done", { id: 1 })).body);
+    expect(unauthorized.error?.code).toBe(RPC_CODES.POLICY_DENIED);
+    expect(unauthorized.error?.data).toBeUndefined();
+    expect(unauthorized.error?.message).toContain("ASSISTANTD_RPC_TOKEN");
+
+    expect(new PanelRpcError(-32002, "x", "INVALID_STATE").label).toBe("INVALID_STATE");
+    expect(new PanelRpcError(-32002, "x").label).toBe("POLICY_DENIED");
+  });
+
+  it("all stand methods Python does not have are refused without asking the daemon", async () => {
+    for (const method of ["config.apply", "system.api_token", "system.shutdown", "system.methods", "outbox.retry"]) {
+      const res = single((await panelCall(method, {})).body);
+      expect(res.error?.code).toBe(RPC_CODES.METHOD_NOT_FOUND);
+      expect(res.error?.message).toContain(method);
+    }
+    expect(daemon.calls).toHaveLength(0);
+  });
+
+  it("validates the JSON-RPC request form in daemon mode and answers notifications with null", async () => {
+    const wrongVersion = single(
+      (await panelCall("x", {}, { raw: JSON.stringify({ jsonrpc: "1.0", id: 1, method: "reminders.list" }) })).body,
+    );
+    expect(wrongVersion.error?.code).toBe(RPC_CODES.INVALID_REQUEST);
+    expect(wrongVersion.error?.message).toContain("jsonrpc");
+
+    const arrayParams = single(
+      (await panelCall("reminders.list", {}, { raw: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "reminders.list", params: ["x"] }) })).body,
+    );
+    expect(arrayParams.error?.code).toBe(RPC_CODES.INVALID_PARAMS);
+    expect(arrayParams.error?.message).toContain("params");
+
+    const emptyBatch = single((await panelCall("x", {}, { raw: "[]" })).body);
+    expect(emptyBatch.error?.code).toBe(RPC_CODES.INVALID_REQUEST);
+    expect(emptyBatch.error?.message).toContain("пакетный вызов");
+    expect(daemon.calls).toHaveLength(0);
+
+    const notification = await dispatchRpc(
+      JSON.stringify({ jsonrpc: "2.0", method: "reminders.list", params: {} }),
+      PANEL,
+      WEB_TOKEN,
+    );
+    expect(notification.body).toBeNull();
+    expect(daemon.calls).toHaveLength(1);
+    expect(daemon.calls[0].method).toBe("reminders.list");
+  });
+
   it("daemonStatus falls back with the reason when the daemon is down", async () => {
     const engine = await getEngine();
     const endpoint = engine.daemonEndpoint();
@@ -363,6 +545,8 @@ describe("HTTP JSON-RPC client", () => {
     expect(rpcEndpointUrl("http://127.0.0.1:8787/other")).toBeNull();
     expect(rpcEndpointUrl("ftp://127.0.0.1:8787")).toBeNull();
     expect(rpcEndpointUrl("http://user:pass@127.0.0.1:8787")).toBeNull();
+    expect(rpcEndpointUrl("http://127.0.0.1:8787?token=secret")).toBeNull();
+    expect(rpcEndpointUrl("http://127.0.0.1:8787/rpc#secret")).toBeNull();
     expect(rpcEndpointUrl("not a url")).toBeNull();
   });
 
@@ -411,6 +595,19 @@ describe("HTTP JSON-RPC client", () => {
     }
   });
 
+  it("does not follow redirects, so the token never leaves for another address", async () => {
+    const target = new FakeDaemon(TOKEN);
+    await target.start();
+    try {
+      daemon.force = { status: 302, headers: { location: `${target.url}/rpc` }, body: {} };
+      const err = await failure();
+      expect(err.code).toBe(RPC_CODES.UNAVAILABLE);
+      expect(target.hits).toBe(0);
+    } finally {
+      await target.stop();
+    }
+  });
+
   it("an unreachable daemon or a bad URL is unavailable with a clear message", async () => {
     await daemon.stop();
     const dead = await call().catch((err: { code: number; message: string }) => err);
@@ -447,7 +644,14 @@ describe("legacy Unix-socket fallback", () => {
           const req = JSON.parse(line) as { id: unknown; method: string; params?: Params };
           const params = req.params ?? {};
           calls.push({ method: req.method, params });
-          const result = req.method === "reminders.list" ? PYTHON_REMINDERS : { status: req.method };
+          const result =
+            req.method === "reminders.list"
+              ? PYTHON_REMINDERS
+              : req.method === "doctor"
+                ? { checks: [{ name: "config", ok: true, detail: "hash=abc123" }] }
+                : req.method === "system.status"
+                  ? PYTHON_STATUS
+                  : { status: req.method };
           sock.write(`${JSON.stringify({ jsonrpc: "2.0", id: req.id, result })}\n`);
           index = buffer.indexOf("\n");
         }
@@ -474,5 +678,24 @@ describe("legacy Unix-socket fallback", () => {
     const rows = res.result as Array<Record<string, unknown>>;
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({ dueAt: "2026-12-24T10:00:00.000Z", snoozeCount: 0, createdBy: "user" });
+  });
+
+  it("keeps the same fail-closed status and item adaptation over the legacy socket", async () => {
+    const engine = await getEngine();
+    const locked = await engine.panelStatus(null);
+    expect(locked.worker).toBe("locked");
+    expect(locked.rpc).toMatchObject({ url: null, reachable: null, token_configured: false });
+    expect(locked.socket.path).toBe(socketPath);
+    expect(calls).toHaveLength(0);
+
+    const status = await engine.panelStatus(WEB_TOKEN);
+    expect(status.mode).toBe("daemon");
+    expect(status.worker).toBe("python-daemon");
+    expect(status.socket).toMatchObject({ path: socketPath, reachable: true });
+    expect(status.rpc).toMatchObject({ url: null, reachable: null, token_configured: false });
+    expect(calls).toHaveLength(1);
+
+    const doctor = single((await panelCall("doctor")).body);
+    expect(doctor.result).toEqual([{ name: "config", ok: true, detail: "hash=abc123" }]);
   });
 });

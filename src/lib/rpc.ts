@@ -120,6 +120,55 @@ export function redactText(text: string): string {
   return redacted.length > 480 ? `${redacted.slice(0, 480)}…` : redacted;
 }
 
+export interface ValidatedRpcRequest {
+  id: JsonRpcId;
+  method: string;
+  params: Record<string, unknown>;
+  isNotification: boolean;
+}
+
+export type RpcValidation =
+  | { ok: true; request: ValidatedRpcRequest }
+  | { ok: false; id: JsonRpcId; isNotification: boolean; error: JsonRpcErrorObject };
+
+/** Проверка формы запроса JSON-RPC 2.0 — общая для встроенного ядра и daemon-ветки dispatchRpc. */
+export function validateRpcRequest(payload: unknown): RpcValidation {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return {
+      ok: false,
+      id: null,
+      isNotification: false,
+      error: { code: RPC_CODES.INVALID_REQUEST, message: "запрос должен быть объектом" },
+    };
+  }
+  const req = payload as Record<string, unknown>;
+  const id: JsonRpcId = typeof req.id === "number" || typeof req.id === "string" ? req.id : null;
+  const isNotification = !("id" in req);
+  const fail = (error: JsonRpcErrorObject): RpcValidation => ({ ok: false, id, isNotification, error });
+  if (req.jsonrpc !== "2.0") {
+    return fail({ code: RPC_CODES.INVALID_REQUEST, message: 'поле "jsonrpc" должно быть "2.0"' });
+  }
+  if (typeof req.method !== "string" || !req.method) {
+    return fail({ code: RPC_CODES.INVALID_REQUEST, message: "method должен быть непустой строкой" });
+  }
+  const params = req.params;
+  if (
+    params !== undefined &&
+    (typeof params !== "object" || params === null || Array.isArray(params))
+  ) {
+    return fail({ code: RPC_CODES.INVALID_PARAMS, message: "params должен быть объектом" });
+  }
+  return {
+    ok: true,
+    request: {
+      id,
+      method: req.method,
+      params: (params ?? {}) as Record<string, unknown>,
+      isNotification,
+    },
+  };
+}
+
 export class RpcDispatcher {
   private readonly methods = new Map<string, Registration>();
 
@@ -184,40 +233,19 @@ export class RpcDispatcher {
     payload: unknown,
     ctx: RpcContext,
   ): Promise<JsonRpcResponse | null> {
-    if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
-      return errorResponse(null, { code: RPC_CODES.INVALID_REQUEST, message: "запрос должен быть объектом" });
+    const valid = validateRpcRequest(payload);
+    if (!valid.ok) {
+      return valid.isNotification ? null : errorResponse(valid.id, valid.error);
     }
-    const req = payload as Record<string, unknown>;
-    const id: JsonRpcId =
-      typeof req.id === "number" || typeof req.id === "string" ? req.id : null;
-    const isNotification = !("id" in req);
-    if (req.jsonrpc !== "2.0") {
-      return isNotification
-        ? null
-        : errorResponse(id, { code: RPC_CODES.INVALID_REQUEST, message: 'поле "jsonrpc" должно быть "2.0"' });
-    }
-    if (typeof req.method !== "string" || !req.method) {
-      return isNotification
-        ? null
-        : errorResponse(id, { code: RPC_CODES.INVALID_REQUEST, message: "method должен быть непустой строкой" });
-    }
-    const params = req.params;
-    if (
-      params !== undefined &&
-      (typeof params !== "object" || params === null || Array.isArray(params))
-    ) {
-      return isNotification
-        ? null
-        : errorResponse(id, { code: RPC_CODES.INVALID_PARAMS, message: "params должен быть объектом" });
-    }
-    const reg = this.methods.get(req.method);
+    const { id, method, params, isNotification } = valid.request;
+    const reg = this.methods.get(method);
     if (!reg) {
       return isNotification
         ? null
-        : errorResponse(id, { code: RPC_CODES.METHOD_NOT_FOUND, message: `метод не найден: ${req.method}` });
+        : errorResponse(id, { code: RPC_CODES.METHOD_NOT_FOUND, message: `метод не найден: ${method}` });
     }
     try {
-      const result = await reg.handler((params ?? {}) as Record<string, unknown>, ctx);
+      const result = await reg.handler(params, ctx);
       if (isNotification) return null;
       return { jsonrpc: "2.0", id, result: result ?? null };
     } catch (err) {

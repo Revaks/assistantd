@@ -1,4 +1,4 @@
-import { RPC_CODES, RpcError, toRpcError, type JsonRpcResponse, type RpcContext } from "@/lib/rpc";
+import { RPC_CODES, RpcError, toRpcError, validateRpcRequest, type JsonRpcResponse, type RpcContext } from "@/lib/rpc";
 import { formatUtc } from "@/lib/timeutil";
 import { getEngine } from "@/core/engine";
 import { daemonCall } from "@/core/daemon";
@@ -36,6 +36,16 @@ export async function dispatchRpc(
       },
     };
   }
+  if (Array.isArray(parsed) && (parsed.length === 0 || parsed.length > 32)) {
+    return {
+      status: 200,
+      body: {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: RPC_CODES.INVALID_REQUEST, message: "пакетный вызов должен содержать от 1 до 32 запросов" },
+      },
+    };
+  }
   const list = Array.isArray(parsed) ? parsed : [parsed];
 
   if (engine.mode === "daemon") {
@@ -63,43 +73,44 @@ export async function dispatchRpc(
     }
     const responses: JsonRpcResponse[] = [];
     for (const item of list) {
-      const req = item as { id?: string | number; method?: string; params?: Record<string, unknown> };
-      if (typeof req?.method !== "string") {
-        responses.push({
-          jsonrpc: "2.0",
-          id: req?.id ?? null,
-          error: { code: RPC_CODES.INVALID_REQUEST, message: "method должен быть строкой" },
-        });
+      const valid = validateRpcRequest(item);
+      if (!valid.ok) {
+        if (!valid.isNotification) {
+          responses.push({ jsonrpc: "2.0", id: valid.id, error: valid.error });
+        }
         continue;
       }
+      const { id, method, params, isNotification } = valid.request;
       try {
-        if (req.method === "system.selftest") {
+        if (method === "system.selftest") {
           // Самопроверка TS-ядра панели не трогает состояние демона и остаётся локальной.
-          const single = await engine.handleRaw(
-            JSON.stringify({ jsonrpc: "2.0", id: req.id ?? null, method: req.method, params: req.params ?? {} }),
-            ctx,
-          );
+          const body = isNotification
+            ? { jsonrpc: "2.0", method, params }
+            : { jsonrpc: "2.0", id, method, params };
+          const single = await engine.handleRaw(JSON.stringify(body), ctx);
           if (single && !Array.isArray(single)) responses.push(single);
-          else
+          else if (!isNotification) {
             responses.push({
               jsonrpc: "2.0",
-              id: req.id ?? null,
+              id,
               error: { code: RPC_CODES.INTERNAL_ERROR, message: "некорректный ответ самопроверки" },
             });
+          }
           continue;
         }
         const result = await daemonCall(endpoint, {
           jsonrpc: "2.0",
-          id: req.id ?? formatUtc(new Date()),
-          method: req.method,
-          params: req.params ?? {},
+          id: id ?? formatUtc(new Date()),
+          method,
+          params,
         });
-        responses.push({ jsonrpc: "2.0", id: req.id ?? null, result });
+        if (!isNotification) responses.push({ jsonrpc: "2.0", id, result });
       } catch (err) {
-        responses.push({ jsonrpc: "2.0", id: req.id ?? null, error: toRpcError(err) });
+        if (!isNotification) responses.push({ jsonrpc: "2.0", id, error: toRpcError(err) });
       }
     }
-    return { status: 200, body: Array.isArray(parsed) ? responses : responses[0] };
+    if (Array.isArray(parsed)) return { status: 200, body: responses.length ? responses : null };
+    return { status: 200, body: responses.length ? responses[0] : null };
   }
 
   const response = await engine.handleRaw(raw, ctx);
