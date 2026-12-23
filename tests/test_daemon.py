@@ -657,6 +657,7 @@ async def test_reload_turns_the_http_server_on_moves_it_and_turns_it_off(tmp_pat
         assert status == 401
         write_policy(p, http_policy(other))
         await d.reload_config()
+        assert not d._retiring_http                        # a server stopped for good is forgotten
         with pytest.raises(ClientConnectorError):
             await http_rpc(port, STATUS_BODY, auth=f"Bearer {HTTP_TOKEN}")
         status, _ = await http_rpc(other, STATUS_BODY, auth=f"Bearer {HTTP_TOKEN}")

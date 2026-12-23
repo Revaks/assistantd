@@ -447,6 +447,8 @@ class Daemon:
                 await server.stop()
             except Exception:
                 log.exception("assistantd: the HTTP server did not stop cleanly")
+            else:
+                self._retiring_http.discard(server)
 
     async def _cleanup_failed_start(self) -> None:
         tasks = [task for task in (self._scheduler_task, self._outbox_task, self._housekeeping_task,
@@ -544,6 +546,8 @@ class Daemon:
             await server.stop()
         except Exception:
             log.exception("assistantd: the HTTP server did not stop cleanly")
+        else:
+            self._retiring_http.discard(server)          # really stopped: nothing is left to wait for
         finally:
             if self._http_server is server:
                 self._http_server = None
@@ -570,6 +574,8 @@ class Daemon:
                     await server.stop()
                 except Exception:
                     log.exception("assistantd: the HTTP server did not stop cleanly")
+                else:
+                    self._retiring_http.discard(server)
                 return
             self._http_server = server
 
