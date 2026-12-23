@@ -1,5 +1,6 @@
 """HTTP JSON-RPC server (spec §10.5, §11.2): bearer token, source filter, limit on failed attempts."""
 
+import asyncio
 import hmac
 import ipaddress
 import logging
@@ -7,6 +8,7 @@ import math
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 
 from aiohttp import web
 
@@ -14,6 +16,10 @@ from ..audit import AuditLogger
 from ..rpc import RpcDispatcher
 
 log = logging.getLogger(__name__)
+
+# The server whose handler the current task is running in; a reload coming through HTTP must
+# not stop that server from inside its own request.
+CURRENT_SERVER: ContextVar["HttpRpcServer | None"] = ContextVar("assistantd_http_server", default=None)
 
 MAX_BODY_BYTES = 1_048_576
 AUTH_FAILED = "http.auth_failed"
@@ -97,10 +103,15 @@ class HttpRpcServer:
         self._rate_limiter = rate_limiter if rate_limiter is not None else AuthRateLimiter()
         self._shutdown_timeout = shutdown_timeout
         self._runner: web.AppRunner | None = None
+        self._stop_task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
         if self._runner is not None:
             raise RuntimeError("the HTTP server is already running")
+        if self._stop_task is not None:
+            if not self._stop_task.done():
+                raise RuntimeError("the HTTP server is still stopping")
+            self._stop_task = None                        # a finished stop: the object may serve again
         app = web.Application(client_max_size=MAX_BODY_BYTES)
         app.router.add_post("/rpc", self._handle)
         # The access log would keep the line of every request, the refused ones included.
@@ -114,21 +125,34 @@ class HttpRpcServer:
         self._runner = runner
 
     async def stop(self) -> None:
-        """Stop listening and end the open connections. Safe to call twice.
+        """Stop listening and end the open connections. Safe to call twice and from a cancelled caller.
 
         A request that is being answered gets `shutdown_timeout` to finish (aiohttp would give
         it a minute); after that it is cut off, the way the other channels cut theirs off at once.
+        The cleanup runs in a task of its own: a caller cut short (a deferred restart cancelled by
+        the daemon's stop) leaves the server stopping rather than half-stopped, and a second
+        caller waits for the same end.
         """
+        if self._runner is None and self._stop_task is None:
+            return
+        if self._stop_task is None:
+            self._stop_task = asyncio.ensure_future(self._stop())
+        await asyncio.shield(self._stop_task)
+
+    async def _stop(self) -> None:
         runner, self._runner = self._runner, None
         if runner is not None:
             await runner.cleanup()
 
     async def _handle(self, request: web.Request) -> web.StreamResponse:
+        token = CURRENT_SERVER.set(self)
         try:
             return await self._answer(request)
         except Exception:
             log.exception("http rpc: a request could not be served")
             return web.json_response({"error": "internal error"}, status=500)
+        finally:
+            CURRENT_SERVER.reset(token)
 
     async def _answer(self, request: web.Request) -> web.StreamResponse:
         peer = _peer_address(request.remote)

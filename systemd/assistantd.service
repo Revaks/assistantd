@@ -1,12 +1,16 @@
 [Unit]
-Description=Local reminder assistant
+Description=assistantd local assistant
+Wants=network-online.target
+After=network-online.target
+
 [Service]
 Type=notify
-ExecStart=%h/.local/share/assistantd/venv/bin/assistantd
+ExecStart=%h/.local/bin/assistantd run
 Restart=always
 RestartSec=5
 WatchdogSec=60
 NoNewPrivileges=true
 UMask=0077
+
 [Install]
 WantedBy=default.target

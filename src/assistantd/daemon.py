@@ -1,112 +1,749 @@
+"""The daemon (spec §4.2, §12): it wires every part together, starts them in order and ends them cleanly."""
+
 import asyncio
 import fcntl
-import json
+import hashlib
+import logging
 import os
+import shutil
 import signal
-import socket
-import struct
-from datetime import UTC, datetime
+import stat
+from collections.abc import Callable, Mapping
+from datetime import datetime
 from pathlib import Path
-from .legacy_store import Store
+from typing import Any
+
+from . import __version__
+from .api import Api
+from .audit import AuditLogger
+from .channels.base import OutboxTransport
+from .channels.desktop import DesktopChannel
+from .channels.http_server import CURRENT_SERVER, HttpRpcServer
+from .channels.telegram import TelegramChannel
+from .channels.telegram_commands import TelegramCommandHandler
+from .channels.unix_server import UnixRpcServer
+from .config.loader import ConfigError, ConfigLoader, ConfigSnapshot
+from .housekeeping import Housekeeping
+from .logging_setup import configure_logging
+from .outbox_sender import OutboxSender
+from .paths import DataPaths
+from .reminders import ReminderService
+from .rpc import RpcDispatcher
+from .scheduler import Scheduler
+from .store.db import Database
+from .store.meta import MetaRepo
+from .store.outbox import OutboxRepo
+from .store.processed import ProcessedRepo
+from .store.reminders import ReminderRepo
+from .systemd_notify import sd_notify
+from .timeutil import format_utc, utc_now
+
+log = logging.getLogger(__name__)
+
+WATCHDOG_INTERVAL = 20.0           # spec §4.2: WATCHDOG=1 every 20 s, WatchdogSec=60 in the unit
+HOUSEKEEPING_INTERVAL = 86400.0    # spec §4.3: once a day
+SHUTDOWN_GRACE = 10.0              # spec §4.2: a step in flight gets this long, then it is cut off
+SHUTDOWN_CANCEL_WAIT = 1.0         # once cancelled, a worker gets this long to go away
+LOCK_FILE = "daemon.lock"           # one daemon per data directory
+FIRST_STARTED_KEY = "first_started_at"
+CLEAN_SHUTDOWN_KEY = "last_shutdown_clean"
+
+# A check of the doctor and what it says: the name a person reads, whether it passed, the detail.
+Check = dict[str, Any]
 
 
-def endpoint():
-    return Path(os.environ['XDG_RUNTIME_DIR']) / 'assistantd/control.sock'
+def _check(name: str, ok: bool, detail: str) -> Check:
+    return {"name": name, "ok": bool(ok), "detail": detail}
 
 
-def notify(message):
-    target = os.getenv('NOTIFY_SOCKET')
-    if target:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
-            sock.sendto(message.encode(), target.replace('@', '\0', 1) if target.startswith('@') else target)
-
-
-async def handle(db, reader, writer):
+def _script_ok(path: Path) -> bool:
     try:
-        peer = writer.get_extra_info('socket').getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-        if struct.unpack('3i',peer)[1] != os.getuid():
-            return
-        reply = {'jsonrpc':'2.0', 'id':None}
-        try:
-            req = json.loads(await asyncio.wait_for(reader.readline(), 5))
-            if not isinstance(req, dict) or req.get('jsonrpc') != '2.0':
-                raise ValueError()
-            reply['id'] = req['id']
-            reply['result'] = db.command(req['method'], req.get('params',{}))
-        except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
-            reply['error'] = {'code':-32602, 'message':'Invalid command, parameters or reminder state'}
-        writer.write(json.dumps(reply).encode()+b'\n')
-        await writer.drain()
-    except (TimeoutError, ConnectionError):
-        pass
-    finally:
-        writer.close()
+        return stat.S_ISREG(path.stat().st_mode) and os.access(path, os.X_OK)
+    except OSError:
+        return False
 
 
-async def deliver(db):
-    while True:
-        row = db.next_message()
-        if not row:
-            await asyncio.sleep(.5)
-            continue
-        title = 'Пропущено' if row['misfire'] else 'Напоминание'
+def _ensure_private_directory(directory: Path) -> None:
+    """The daemon's own directory: a real directory of this user, made 0700; a symlink is refused.
+
+    chmod follows a symlink, so a link here would let something else decide where the daemon
+    writes and whose directory it tightens: the link is named and refused.
+    """
+    try:
+        found = directory.lstat()
+    except FileNotFoundError:
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        found = directory.lstat()
+    if stat.S_ISLNK(found.st_mode):
+        raise RuntimeError(f"{directory} is a symbolic link")
+    if not stat.S_ISDIR(found.st_mode):
+        raise RuntimeError(f"{directory} is not a directory")
+    if found.st_uid != os.geteuid():
+        raise RuntimeError(f"{directory} belongs to another user")
+    os.chmod(directory, 0o700)
+
+
+class Daemon:
+    def __init__(
+        self,
+        paths: DataPaths,
+        *,
+        outbox_transports: Mapping[str, OutboxTransport] | None = None,
+        notify: Callable[[str], None] | None = None,
+    ) -> None:
+        self._paths = paths
+        self._injected = dict(outbox_transports or {})
+        self._notify = notify if notify is not None else sd_notify
+
+        self._loader: ConfigLoader | None = None
+        self._snapshot: ConfigSnapshot | None = None
+        self._db: Database | None = None
+        self._meta: MetaRepo | None = None
+        self._audit: AuditLogger | None = None
+        self._processed_repo: ProcessedRepo | None = None
+        self._outbox_repo: OutboxRepo | None = None
+        self._reminders: ReminderService | None = None
+        self._outbox_sender: OutboxSender | None = None
+        self._scheduler: Scheduler | None = None
+        self._desktop: DesktopChannel | None = None
+        self._telegram: TelegramChannel | None = None
+        self._telegram_handler: TelegramCommandHandler | None = None
+        self._dispatcher: RpcDispatcher | None = None
+        self._api: Api | None = None
+        self._unix_server: UnixRpcServer | None = None
+        self._http_server: HttpRpcServer | None = None
+        self._transports: dict[str, OutboxTransport] | None = None
+        self._scheduler_task: asyncio.Task[None] | None = None
+        self._outbox_task: asyncio.Task[None] | None = None
+        self._housekeeping_task: asyncio.Task[None] | None = None
+        self._watchdog_task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+        self._stop_task: asyncio.Task[None] | None = None
+        self._start_done = asyncio.Event()
+        self._starting = False
+        self._started = False
+        self._lock_fd: int | None = None
+        self._reload_lock = asyncio.Lock()
+        self._http_start_lock = asyncio.Lock()
+        self._deferred_restarts: set[asyncio.Task[None]] = set()
+        self._retiring_http: set[HttpRpcServer] = set()   # asked to stop, maybe still finishing
+        self._desktop_enabled = False
+        self._telegram_enabled = False
+        self._telegram_token: str | None = None
+        self._started_at: datetime | None = None
+
+    @property
+    def snapshot(self) -> ConfigSnapshot:
+        """The configuration the daemon works with now; refused before `start()`."""
+        if self._snapshot is None:
+            raise RuntimeError("the daemon has not started")
+        return self._snapshot
+
+    # --- start ---------------------------------------------------------------
+
+    async def start(self) -> None:
+        """Prepare the directories, reconcile what an earlier run left, and start serving."""
+        if self._started or self._starting:
+            raise RuntimeError("the daemon is already running")
+        if os.geteuid() == 0:
+            raise RuntimeError("assistantd must not run as root: run it as your user (spec §1.2)")
+        self._starting = True
         try:
-            proc = await asyncio.create_subprocess_exec('notify-send','--',title,row['text'])
             try:
-                sent = await asyncio.wait_for(proc.wait(), 10) == 0
-            except TimeoutError:
-                proc.kill()
-                await proc.wait()
-                sent = False
-        except OSError:
-            sent = False
-        db.finish(row['id'], sent)
-
-
-async def run():
-    if not os.getuid():
-        raise SystemExit('Run as a regular user')
-    os.umask(0o077)
-    path = endpoint()
-    state = Path(os.getenv('XDG_STATE_HOME') or Path.home()/'.local/state')/'assistantd'
-    for directory in (path.parent,state):
-        directory.mkdir(parents=True, exist_ok=True)
-        directory.chmod(0o700)
-    lock = (state/'daemon.lock').open('a')
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    db = Store(state/'state.db')
-    db.reconcile(datetime.now(UTC))
-    path.unlink(missing_ok=True)
-    server = await asyncio.start_unix_server(lambda r,w: handle(db,r,w), path)
-    path.chmod(0o600)
-    stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig,stop.set)
-    async with server, asyncio.TaskGroup() as tasks:
-        sender = tasks.create_task(deliver(db))
-        notify('READY=1')
-        heartbeat = loop.time()
-        try:
-            while not stop.is_set():
-                db.reconcile(datetime.now(UTC))
-                if loop.time() >= heartbeat:
-                    notify('WATCHDOG=1')
-                    heartbeat = loop.time()+20
-                try:
-                    await asyncio.wait_for(stop.wait(), .5)
-                except TimeoutError:
-                    pass
+                self._paths.config_dir.mkdir(parents=True, exist_ok=True)
+                _ensure_private_directory(self._paths.data_dir)
+                _ensure_private_directory(self._paths.runtime_dir)
+                self._take_lock()
+                loader = ConfigLoader(self._paths.config_dir)
+                snapshot = loader.load_initial()             # a ConfigError propagates: the daemon does not start
+                self._loader = loader
+                self._snapshot = snapshot
+                now = utc_now()
+                self._started_at = now
+                self._open_database()
+                was_unclean = self._take_startup_marker(now)
+                self._apply_snapshot_flags(snapshot)
+                self._build_service()
+                self._build_channels()                       # built before the reconciliation: its alerts know them
+                await self._reconcile(now, was_unclean)
+                self._build_api_and_servers()
+                await self._launch()
+            except BaseException:
+                await self._cleanup_failed_start()
+                raise
+            self._started = True
         finally:
-            notify('STOPPING=1')
-            sender.cancel()
-            path.unlink(missing_ok=True)
-            db.db.close()
+            self._starting = False
+            self._start_done.set()
+
+    def _take_lock(self) -> None:
+        """One daemon per data directory: the lock is held for the whole life of the process."""
+        lock_path = self._paths.data_dir / LOCK_FILE
+        try:
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except OSError as exc:
+            raise RuntimeError(f"{lock_path} could not be opened for locking "
+                               f"({exc.strerror or type(exc).__name__})") from None
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("another assistantd is already running") from None
+            os.fchmod(fd, 0o600)
+        except BaseException:
+            os.close(fd)                                 # never leave the descriptor behind half-taken
+            raise
+        self._lock_fd = fd
+
+    def _release_lock(self) -> None:
+        fd, self._lock_fd = self._lock_fd, None
+        if fd is not None:
+            try:
+                os.close(fd)                             # closing the descriptor drops the lock
+            except OSError:
+                pass
+
+    def _open_database(self) -> None:
+        db = Database(self._paths.db_path)
+        db.open()                                        # the migrations are applied by open() itself
+        self._db = db
+        self._meta = MetaRepo(db)
+        self._audit = AuditLogger(db)
+
+    def _take_startup_marker(self, now: datetime) -> bool:
+        first_started = self._meta.get(FIRST_STARTED_KEY)
+        was_unclean = self._meta.get(CLEAN_SHUTDOWN_KEY) == "0" and first_started is not None
+        if first_started is None:
+            self._meta.set(FIRST_STARTED_KEY, format_utc(now))
+        self._meta.set(CLEAN_SHUTDOWN_KEY, "0")
+        return was_unclean
+
+    def _apply_snapshot_flags(self, snapshot: ConfigSnapshot) -> None:
+        policy = snapshot.policy
+        self._desktop_enabled = policy.desktop.enabled
+        self._telegram_token = snapshot.telegram_token
+        self._telegram_enabled = policy.telegram is not None and snapshot.telegram_token is not None
+
+    def _build_service(self) -> None:
+        self._processed_repo = ProcessedRepo(self._db)
+        self._outbox_repo = OutboxRepo(self._db)
+        self._reminders = ReminderService(
+            db=self._db, repo=ReminderRepo(self._db), outbox=self._outbox_repo,
+            desktop_enabled=lambda: self._desktop_enabled,
+            telegram_enabled=lambda: self._telegram_on(),
+            audit=self._audit, on_change=self._wake_scheduler, on_outbox=self._wake_outbox)
+
+    async def _reconcile(self, now: datetime, was_unclean: bool) -> None:
+        interrupted = self._interrupt_unfinished(now)
+        if interrupted:
+            self._alert(f"assistantd: прервано запусков: {interrupted}")
+        await self._reminders.fire_due(now, at_start=True)   # anything overdue while off is missed (spec §12.1)
+        if was_unclean:
+            self._alert("assistantd: перезапуск после сбоя")
+
+    def _interrupt_unfinished(self, now: datetime) -> int:
+        """Mark the runs an earlier life left unfinished; return how many there were."""
+        conn = self._db.conn
+        with self._db.transaction():
+            conn.execute(
+                "UPDATE run_steps SET status = 'failed', error = 'interrupted' "
+                "WHERE finished_at IS NULL AND run_id IN (SELECT id FROM runs WHERE status IN ('queued', 'running'))")
+            cursor = conn.execute(
+                "UPDATE runs SET status = 'interrupted', finished_at = ?, error = 'interrupted' "
+                "WHERE status IN ('queued', 'running')", (format_utc(now),))
+            return cursor.rowcount
+
+    def _build_channels(self) -> None:
+        self._desktop = DesktopChannel(enabled=self._desktop_enabled)
+        transports: dict[str, OutboxTransport] = {"desktop": self._desktop}
+        self._transports = transports
+        if self._telegram_enabled:
+            self._make_telegram()
+        transports.update(self._injected)                # what the caller gave replaces the transport of that channel
+        self._outbox_sender = OutboxSender(db=self._db, repo=self._outbox_repo, transports=transports,
+                                           audit=self._audit)
+
+    def _make_telegram(self) -> None:
+        policy = self._snapshot.policy.telegram
+        handler = TelegramCommandHandler(
+            db=self._db, reminders=self._reminders, outbox=self._outbox_repo, processed=self._processed_repo,
+            allowed_user_ids=set(policy.allowed_user_ids),
+            status_provider=lambda: self._api.status_summary(),
+            on_change=self._wake_scheduler, on_outbox=self._wake_outbox)
+        channel = TelegramChannel(token=self._telegram_token, allowed_user_ids=set(policy.allowed_user_ids),
+                                  handler=handler, meta=self._meta)
+        self._telegram_handler, self._telegram = handler, channel
+        self._transports["telegram"] = channel
+
+    def _build_api_and_servers(self) -> None:
+        dispatcher = RpcDispatcher()
+        api = Api(version=__version__, started_at=self._started_at, loader=self._loader, db=self._db,
+                  reminders=self._reminders, outbox=self._outbox_repo, audit=self._audit,
+                  status_extra=self._channels_status, reload_config=self.reload_config,
+                  doctor_checks=self.run_doctor)
+        api.register(dispatcher)
+        self._dispatcher, self._api = dispatcher, api
+        self._unix_server = UnixRpcServer(self._paths.socket_path, dispatcher)
+        self._http_server = self._make_http_server() if self._snapshot.policy.network.http.enabled else None
+
+    def _make_http_server(self) -> HttpRpcServer:
+        http = self._snapshot.policy.network.http
+        return HttpRpcServer(host=http.bind, port=http.port, dispatcher=self._dispatcher,
+                             token=self._snapshot.api_token, allowed_cidrs=list(http.allowed_cidrs), audit=self._audit)
+
+    def _telegram_on(self) -> bool:
+        """Configured and really there: a channel whose start failed stays off until the Telegram
+        settings change in a reload or the daemon restarts."""
+        return self._telegram_enabled and self._telegram is not None
+
+    def _channels_status(self) -> dict[str, Any]:
+        return {"channels": {"desktop": self._desktop_enabled, "telegram": self._telegram_on()}}
+
+    async def _launch(self) -> None:
+        self._run_housekeeping()                         # once right after reconciliation, then daily
+        await self._unix_server.start()
+        if self._http_server is not None:
+            await self._http_server.start()
+        self._scheduler = Scheduler([self._reminders], now=utc_now)
+        self._scheduler_task = asyncio.create_task(self._scheduler.run())
+        self._outbox_task = asyncio.create_task(self._outbox_sender.run())
+        if self._telegram is not None:
+            await self._telegram.start()
+        self._housekeeping_task = asyncio.create_task(self._housekeeping_loop())
+        self._watchdog_task = asyncio.create_task(self._watchdog())
+        self._notify("READY=1")
+
+    def _wake_scheduler(self) -> None:
+        if self._scheduler is not None:
+            self._scheduler.wake()
+
+    def _wake_outbox(self) -> None:
+        if self._outbox_sender is not None:
+            self._outbox_sender.wake()
+
+    # --- notices -------------------------------------------------------------
+
+    def _alert(self, text: str, *, severity: str = "warning", dedup_key: str | None = None) -> None:
+        """Queue a notice for every enabled channel.
+
+        The dedup key is completed with the channel: the outbox keeps one row per key, so one key
+        for both channels would let only the first of them through.
+        """
+        with self._db.transaction():
+            if self._desktop_enabled:
+                self._outbox_repo.enqueue(
+                    channel="desktop", payload={"text": text, "severity": severity},
+                    dedup_key=None if dedup_key is None else f"{dedup_key}:desktop", now=utc_now())
+            if self._telegram_on():
+                self._outbox_repo.enqueue(
+                    channel="telegram", payload={"text": text},
+                    dedup_key=None if dedup_key is None else f"{dedup_key}:telegram", now=utc_now())
+        self._wake_outbox()
+
+    def _config_error_alert(self, exc: ConfigError) -> None:
+        digest = hashlib.sha256(str(exc).encode("utf-8")).hexdigest()[:16]
+        hour = format_utc(utc_now())[:13]                # the hour of the day, as 2026-12-23T10
+        self._alert(f"assistantd: ошибка конфигурации: {exc}", severity="critical",
+                    dedup_key=f"config-error:{digest}:{hour}")
+
+    # --- run and stop --------------------------------------------------------
+
+    async def run(self) -> None:
+        """Start and serve until `stop()`."""
+        await self.start()
+        try:
+            await self._stop_event.wait()
+        finally:
+            await self.stop()
+
+    async def stop(self) -> None:
+        """Stop the daemon: no new commands, the workers ended, the clean marker stored, the database closed.
+
+        Safe to call twice, before `start()` and from a task that is cancelled itself: the work
+        runs in a task of its own that keeps going whatever happens to the caller. A stop that
+        arrives while `start()` is still running waits for it and stops the daemon right after.
+        """
+        if not self._started and not self._starting:
+            return                                       # never started: nothing here is ours
+        self._stop_event.set()
+        if self._starting:
+            await self._start_done.wait()                # start() will finish (or fail); then the shutdown goes on
+        if self._stop_task is None and self._started:
+            self._stop_task = asyncio.ensure_future(self._shutdown())
+        if self._stop_task is not None:
+            await asyncio.shield(self._stop_task)
+
+    async def _shutdown(self) -> None:
+        self._notify("STOPPING=1")
+        await self._let_reload_finish()
+        await self._settle_deferred_restarts()
+        await self._stop_servers()
+        if self._scheduler is not None:
+            self._scheduler.stop()
+        if self._outbox_sender is not None:
+            self._outbox_sender.stop()
+        workers = [task for task in (self._scheduler_task, self._outbox_task) if task is not None]
+        if workers:
+            _done, pending = await asyncio.wait(workers, timeout=SHUTDOWN_GRACE)
+            for task in pending:                         # a step in flight got its grace; the rest is cut off
+                task.cancel()
+            _done, stubborn = await asyncio.wait(workers, timeout=SHUTDOWN_CANCEL_WAIT)
+            for _task in stubborn:
+                log.error("assistantd: a worker did not stop after its cancellation; going on without it")
+            for task in workers:
+                if task.done() and not task.cancelled():
+                    task.exception()                     # taken, so asyncio does not warn about it later
+        periodic = [task for task in (self._housekeeping_task, self._watchdog_task) if task is not None]
+        for task in periodic:
+            task.cancel()
+        if periodic:
+            await asyncio.wait(periodic, timeout=SHUTDOWN_CANCEL_WAIT)
+        if self._telegram is not None:
+            try:
+                await self._telegram.stop()
+            except Exception:
+                log.exception("assistantd: the Telegram channel did not stop cleanly")
+        try:
+            if self._db is not None:
+                try:
+                    if self._meta is not None:
+                        self._meta.set(CLEAN_SHUTDOWN_KEY, "1")
+                except Exception:
+                    log.exception("assistantd: the clean shutdown marker could not be stored")
+                finally:
+                    self._db.close()
+        finally:
+            self._release_lock()
+
+    async def _let_reload_finish(self) -> None:
+        """A reload that is under way ends before its servers are stopped and the database closed."""
+        try:
+            await asyncio.wait_for(self._reload_lock.acquire(), timeout=SHUTDOWN_GRACE)
+        except TimeoutError:
+            log.error("assistantd: a configuration reload did not finish within the shutdown grace")
+            return
+        self._reload_lock.release()
+
+    async def _settle_deferred_restarts(self) -> None:
+        """A deferred HTTP restart stops its old server; the stop event is set, so it starts no new one."""
+        tasks = [task for task in self._deferred_restarts if not task.done()]
+        if tasks:
+            _done, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE)
+            for task in pending:
+                task.cancel()
+            await asyncio.wait(tasks, timeout=SHUTDOWN_CANCEL_WAIT)
+        self._deferred_restarts.clear()
+
+    async def _stop_servers(self) -> None:
+        for what, server in (("the control server", self._unix_server), ("the HTTP server", self._http_server)):
+            if server is None:
+                continue
+            try:
+                await server.stop()
+            except Exception:
+                log.exception("assistantd: %s did not stop cleanly", what)
+        for server in list(self._retiring_http):         # a stop cut short by a cancelled caller ends here
+            try:
+                await server.stop()
+            except Exception:
+                log.exception("assistantd: the HTTP server did not stop cleanly")
+            else:
+                self._retiring_http.discard(server)
+
+    async def _cleanup_failed_start(self) -> None:
+        tasks = [task for task in (self._scheduler_task, self._outbox_task, self._housekeeping_task,
+                                   self._watchdog_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self._scheduler is not None:
+            self._scheduler.stop()
+        if self._outbox_sender is not None:
+            self._outbox_sender.stop()
+        if self._telegram is not None:
+            try:
+                await self._telegram.stop()
+            except Exception:
+                log.exception("assistantd: the Telegram channel did not stop cleanly")
+        await self._stop_servers()
+        try:
+            if self._db is not None:
+                self._db.close()
+        finally:
+            self._release_lock()
+            self._snapshot, self._loader = None, None    # as before start(): nothing is left to be asked of
+
+    # --- reload --------------------------------------------------------------
+
+    async def reload_config(self) -> ConfigSnapshot:
+        """Validate the files again and put the new configuration to work; the old one stays on error."""
+        if not self._started or self._stop_event.is_set():
+            raise RuntimeError("the daemon is not running")
+        async with self._reload_lock:                    # one reload at a time: two would race for the servers
+            if self._stop_event.is_set():                # a stop may have begun while this reload waited
+                raise RuntimeError("the daemon is not running")
+            return await self._reload_locked()
+
+    async def _reload_locked(self) -> ConfigSnapshot:
+        old = self._snapshot
+        try:
+            snapshot = self._loader.reload()
+        except ConfigError as exc:
+            log.error("assistantd: configuration is invalid: %s", "; ".join(exc.errors))
+            self._config_error_alert(exc)
+            raise
+        self._snapshot = snapshot
+        old_desktop_enabled = self._desktop_enabled
+        self._apply_snapshot_flags(snapshot)
+        allowed = set(snapshot.policy.telegram.allowed_user_ids) if snapshot.policy.telegram is not None else set()
+        if self._telegram_handler is not None:
+            self._telegram_handler.allowed_user_ids = set(allowed)
+        if self._telegram is not None:
+            self._telegram.allowed_user_ids = set(allowed)
+        if old_desktop_enabled != self._desktop_enabled:
+            self._remake_desktop_transport()
+        if old.policy.network.http != snapshot.policy.network.http or old.api_token != snapshot.api_token:
+            await self._restart_http(snapshot)
+        if self._telegram_changed(old, snapshot):
+            await self._restart_telegram(snapshot)
+        return snapshot
+
+    def _telegram_changed(self, old: ConfigSnapshot, new: ConfigSnapshot) -> bool:
+        old_enabled = old.policy.telegram is not None and old.telegram_token is not None
+        return (old_enabled, old.telegram_token) != (self._telegram_enabled, self._telegram_token)
+
+    def _remake_desktop_transport(self) -> None:
+        self._desktop = DesktopChannel(enabled=self._desktop_enabled)
+        if self._transports is not None:
+            self._transports["desktop"] = self._desktop
+            self._transports.update(self._injected)
+
+    async def _restart_http(self, snapshot: ConfigSnapshot) -> None:
+        old = self._http_server
+        if old is not None and CURRENT_SERVER.get() is old:
+            # The reload came through this very server: awaiting its stop here would wait for this
+            # very request. The restart runs as a task of its own once the answer is on its way.
+            self._defer(self._deferred_http_restart(old))
+            return
+        if old is not None:
+            await self._stop_http(old)
+        if snapshot.policy.network.http.enabled:
+            await self._start_http_server()
+
+    async def _deferred_http_restart(self, old: HttpRpcServer) -> None:
+        await self._stop_http(old)
+        if self._stop_event.is_set() or not self._snapshot.policy.network.http.enabled:
+            return
+        if self._http_server is None:                    # a later reload may have started one already
+            await self._start_http_server()
+
+    async def _stop_http(self, server: HttpRpcServer) -> None:
+        """Stop the server while it stays known to the daemon until its stop has really finished:
+        a stop cut short by a cancelled caller is awaited again in `_stop_servers`."""
+        self._retiring_http.add(server)
+        try:
+            await server.stop()
+        except Exception:
+            log.exception("assistantd: the HTTP server did not stop cleanly")
+        else:
+            self._retiring_http.discard(server)          # really stopped: nothing is left to wait for
+        finally:
+            if self._http_server is server:
+                self._http_server = None
+
+    def _defer(self, coroutine: Any) -> None:
+        task = asyncio.ensure_future(coroutine)
+        self._deferred_restarts.add(task)
+        task.add_done_callback(self._deferred_restarts.discard)
+
+    async def _start_http_server(self) -> None:
+        async with self._http_start_lock:                # one start at a time: a deferred restart and a reload
+            if self._http_server is not None or self._stop_event.is_set():
+                return
+            server = self._make_http_server()
+            try:
+                await server.start()
+            except Exception as exc:
+                log.exception("assistantd: the HTTP server could not be started")
+                self._alert(f"assistantd: HTTP-сервер не запущен ({type(exc).__name__})", severity="critical")
+                return
+            if self._stop_event.is_set():                # the stop began while the server was coming up
+                self._retiring_http.add(server)
+                try:
+                    await server.stop()
+                except Exception:
+                    log.exception("assistantd: the HTTP server did not stop cleanly")
+                else:
+                    self._retiring_http.discard(server)
+                return
+            self._http_server = server
+
+    async def _restart_telegram(self, snapshot: ConfigSnapshot) -> None:
+        old, self._telegram, self._telegram_handler = self._telegram, None, None
+        self._transports.pop("telegram", None)
+        self._transports.update(self._injected)
+        if old is not None:
+            try:
+                await old.stop()
+            except Exception:
+                log.exception("assistantd: the Telegram channel did not stop cleanly")
+        if not self._telegram_enabled:
+            return
+        try:
+            self._make_telegram()
+            self._transports.update(self._injected)
+            await self._telegram.start()
+        except Exception as exc:
+            log.exception("assistantd: the Telegram channel could not be started")
+            self._telegram, self._telegram_handler = None, None
+            self._transports.pop("telegram", None)
+            self._transports.update(self._injected)
+            self._alert(f"assistantd: канал Telegram не запущен ({type(exc).__name__})", severity="critical")
+
+    # --- housekeeping and the watchdog ---------------------------------------
+
+    def _run_housekeeping(self) -> None:
+        try:
+            Housekeeping(db=self._db, outbox=self._outbox_repo, processed=self._processed_repo,
+                         retention=self._snapshot.policy.retention).run_once(utc_now())
+        except Exception:
+            log.exception("assistantd: housekeeping failed")
+
+    async def _housekeeping_loop(self) -> None:
+        while True:
+            await asyncio.sleep(HOUSEKEEPING_INTERVAL)
+            self._run_housekeeping()
+
+    async def _watchdog(self) -> None:
+        while True:
+            await asyncio.sleep(WATCHDOG_INTERVAL)
+            self._notify("WATCHDOG=1")
+
+    # --- doctor --------------------------------------------------------------
+
+    async def run_doctor(self) -> list[Check]:
+        """Check every part of the daemon; the list is meant for a person and never holds a secret."""
+        if not self._started or self._stop_event.is_set():
+            raise RuntimeError("the daemon is not running")
+        snapshot = self._snapshot
+        return [
+            _check("config", True, snapshot.config_hash),
+            self._check_database(),
+            self._check_scripts(snapshot),
+            self._check_api_token(snapshot),
+            self._check_http(snapshot),
+            await self._check_telegram(),
+            self._check_desktop(),
+            self._check_outbox(),
+        ]
+
+    def _check_database(self) -> Check:
+        try:
+            self._db.conn.execute("SELECT 1").fetchone()
+        except Exception as exc:
+            return _check("database", False, f"{type(exc).__name__}: {exc}")
+        return _check("database", True, "ok")
+
+    def _check_scripts(self, snapshot: ConfigSnapshot) -> Check:
+        scripts = snapshot.policy.scripts
+        if not scripts:
+            return _check("scripts", True, "none configured")
+        bad = sorted(name for name, script in scripts.items()
+                     if not _script_ok(snapshot.config_dir / script.path))
+        if bad:
+            return _check("scripts", False, "not executable: " + ", ".join(bad))
+        return _check("scripts", True, f"{len(scripts)} executable")
+
+    def _check_api_token(self, snapshot: ConfigSnapshot) -> Check:
+        if not snapshot.policy.network.http.enabled:
+            return _check("api_token", True, "disabled")
+        path = snapshot.config_dir / snapshot.policy.network.http.token_file
+        try:
+            info = path.stat()
+        except OSError:
+            return _check("api_token", False, "file does not exist")
+        if not stat.S_ISREG(info.st_mode):
+            return _check("api_token", False, "not a regular file")
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o077:
+            return _check("api_token", False, f"mode {mode:04o}, expected 0600")
+        try:
+            token = path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return _check("api_token", False, "not readable as UTF-8 text")
+        if len(token.encode("utf-8")) < 32:
+            return _check("api_token", False, "token is shorter than 32 bytes")
+        return _check("api_token", True, "configured")
+
+    def _check_http(self, snapshot: ConfigSnapshot) -> Check:
+        http = snapshot.policy.network.http
+        if not http.enabled:
+            return _check("http_server", True, "disabled")
+        return _check("http_server", self._http_server is not None, f"{http.bind}:{http.port}")
+
+    async def _check_telegram(self) -> Check:
+        if not self._telegram_enabled:
+            return _check("telegram", True, "disabled")
+        if self._telegram is None:
+            return _check("telegram", False, "not running")
+        try:
+            username = await self._telegram.check()
+        except Exception as exc:
+            return _check("telegram", False, str(exc))
+        return _check("telegram", True, username)
+
+    def _check_desktop(self) -> Check:
+        if not self._desktop_enabled:
+            return _check("desktop", True, "disabled")
+        found = shutil.which("notify-send")
+        return _check("desktop", found is not None, found or "not found")
+
+    def _check_outbox(self) -> Check:
+        pending, dead = self._outbox_repo.count_pending(), self._outbox_repo.count_dead()
+        return _check("outbox", dead == 0, f"pending={pending} dead={dead}")
 
 
-def main():
-    asyncio.run(run())
+async def run_daemon(paths: DataPaths) -> int:
+    """Run the daemon until a stop signal; 0 after a clean stop, 1 when the configuration is invalid."""
+    configure_logging()
+    daemon = Daemon(paths)
+    loop = asyncio.get_running_loop()
+    background: set[asyncio.Task[None]] = set()
 
+    async def reload_on_sighup() -> None:
+        try:
+            await daemon.reload_config()
+        except ConfigError as exc:
+            log.error("assistantd: configuration was not reloaded: %s", "; ".join(exc.errors))
+        except RuntimeError as exc:
+            log.info("assistantd: reload on SIGHUP was skipped: %s", exc)
 
-if __name__ == '__main__':
-    main()
+    def spawn(coroutine: Any) -> None:
+        task = asyncio.ensure_future(coroutine)
+        background.add(task)
+        task.add_done_callback(background.discard)
+
+    handlers = ((signal.SIGTERM, lambda: spawn(daemon.stop())),
+                (signal.SIGINT, lambda: spawn(daemon.stop())),
+                (signal.SIGHUP, lambda: spawn(reload_on_sighup())))
+    for signum, handler in handlers:
+        try:
+            loop.add_signal_handler(signum, handler)
+        except (NotImplementedError, RuntimeError):
+            pass
+    try:
+        await daemon.run()
+    except ConfigError as exc:
+        log.error("assistantd: invalid configuration: %s", "; ".join(exc.errors))
+        return 1
+    except RuntimeError as exc:
+        log.error("assistantd: cannot start: %s", exc)      # root, a second instance, a symlinked path
+        return 1
+    finally:
+        for signum, _handler in handlers:
+            try:
+                loop.remove_signal_handler(signum)
+            except (NotImplementedError, RuntimeError):
+                pass
+    return 0

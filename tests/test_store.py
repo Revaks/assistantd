@@ -412,3 +412,12 @@ def test_meta_upsert_is_visible_to_other_repositories_on_the_same_database(tmp_p
     meta.set("k", "2")
     assert MetaRepo(db).get("k") == "2"
     assert db.conn.execute("SELECT COUNT(*) FROM meta").fetchone()[0] == 1
+
+
+def test_a_symlinked_database_file_is_refused(tmp_path):
+    target = tmp_path / "elsewhere.db"
+    link = tmp_path / "s.db"
+    os.symlink(target, link)
+    with pytest.raises(RuntimeError, match="symbolic link"):
+        Database(link).open()
+    assert not target.exists()                              # nothing was created through the link

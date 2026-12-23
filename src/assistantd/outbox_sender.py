@@ -116,6 +116,11 @@ class OutboxSender(DueHandler):
             error, retryable, retry_after = f"{type(exc).__name__} while sending", True, None
             log.error("outbox message %s (%s): %s", message.id, message.channel, error)
         else:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                # The transport swallowed the cancellation (Python 3.14 makes wait_for return
+                # normally then): the message never left, so it must not be marked sent.
+                raise asyncio.CancelledError
             self._repo.mark_sent(message.id, now=now)
             return
         if self._repo.get(message.id) is None:

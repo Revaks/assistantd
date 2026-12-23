@@ -29,6 +29,8 @@ class Database:
             raise RuntimeError("database is already open")
         on_disk = self._path.name != ":memory:"
         if on_disk:
+            if self._path.is_symlink():
+                raise RuntimeError(f"{self._path} is a symbolic link")
             self._path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         conn = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
         try:

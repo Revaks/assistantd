@@ -110,8 +110,12 @@ class ReminderService(DueHandler):
     def count_by_status(self) -> dict[str, int]:
         return self._repo.count_by_status()
 
-    async def fire_due(self, now: datetime) -> None:
+    async def fire_due(self, now: datetime, *, at_start: bool = False) -> None:
         """Move every pending reminder due at `now` to `notified` and queue its messages.
+
+        `at_start` marks the startup reconciliation: a reminder that was due while the daemon was
+        not running is a misfire however short the lateness (spec §9.2, §12.1); in normal running
+        only a lateness strictly over the grace is one.
 
         Each reminder shares one transaction with its messages, so it is never marked without
         them or the other way round; an error while queuing propagates and leaves it pending
@@ -119,7 +123,7 @@ class ReminderService(DueHandler):
         """
         _require_aware(now, "reminder clock")
         for reminder in self._repo.due_pending(now):
-            self._notify(reminder, now)
+            self._notify(reminder, now, missed=at_start)
 
     def next_due(self) -> datetime | None:
         return self._repo.next_due_at()
@@ -140,8 +144,8 @@ class ReminderService(DueHandler):
         self._on_change()
         return reminder
 
-    def _notify(self, reminder: Reminder, now: datetime) -> None:
-        misfire = (now - reminder.due_at) > MISFIRE_GRACE
+    def _notify(self, reminder: Reminder, now: datetime, *, missed: bool = False) -> None:
+        misfire = missed or (now - reminder.due_at) > MISFIRE_GRACE
         display = reminder.text
         if misfire:
             when = reminder.due_at.astimezone().strftime("%Y-%m-%d %H:%M")    # local time of this machine

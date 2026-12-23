@@ -34,6 +34,11 @@ async def _run(argv: list[str], env: dict[str, str], timeout: float) -> tuple[in
         _kill(process)
         await process.wait()
         raise PermanentDeliveryError(f"{argv[0]} did not answer within {timeout:g} s and was killed") from None
+    except BaseException:
+        # The wait was cancelled (the daemon is stopping) or failed: the binary must not outlive it.
+        _kill(process)
+        await process.wait()
+        raise
     return process.returncode, stderr.decode(errors="replace").strip()[:200]
 
 

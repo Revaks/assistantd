@@ -97,11 +97,11 @@ class DefaultsConfig(_Model):
 
 
 class RetentionConfig(_Model):
-    events_days: int = 30
-    runs_days: int = 90
-    audit_days: int = 180
-    outbox_sent_days: int = 7
-    processed_messages_days: int = 7
+    events_days: int = Field(default=30, ge=0)
+    runs_days: int = Field(default=90, ge=0)
+    audit_days: int = Field(default=180, ge=0)
+    outbox_sent_days: int = Field(default=7, ge=0)
+    processed_messages_days: int = Field(default=7, ge=0)
 
 
 class LlmConfig(_Model):
