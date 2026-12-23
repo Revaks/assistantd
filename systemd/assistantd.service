@@ -9,6 +9,8 @@ ExecStart=%h/.local/bin/assistantd run
 Restart=always
 RestartSec=5
 WatchdogSec=60
+NoNewPrivileges=true
+UMask=0077
 
 [Install]
 WantedBy=default.target

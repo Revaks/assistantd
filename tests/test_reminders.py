@@ -417,3 +417,17 @@ async def test_next_due_follows_the_pending_reminders_only(tmp_path):
 def test_the_service_is_a_due_handler(tmp_path):
     svc, *_ = make(tmp_path)
     assert isinstance(svc, DueHandler)
+
+
+async def test_fire_due_at_start_counts_even_a_small_lateness_as_missed(tmp_path):
+    r = rig(tmp_path)
+    r.svc.create(text="tea", due_at=T0, created_by="user")
+    await r.svc.fire_due(T0 + 30 * SECOND, at_start=True)
+    late = r.repo.list()[0]
+    assert (late.status, late.misfire) == ("notified", True)
+    desktop = next(m for m in r.outbox.due(T0 + 2 * MINUTE) if m.channel == "desktop")
+    assert desktop.payload["text"].startswith("⏰ Пропущено") and desktop.payload["severity"] == "warning"
+    running = rig(tmp_path / "b")                           # the same lateness while running is no misfire
+    running.svc.create(text="tea", due_at=T0, created_by="user")
+    await running.svc.fire_due(T0 + 30 * SECOND)
+    assert running.repo.list()[0].misfire is False

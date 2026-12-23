@@ -32,9 +32,16 @@ class ControlClient:
             sock.sendall(json.dumps(request, ensure_ascii=False).encode("utf-8") + b"\n")
             with sock.makefile("rb") as lines:
                 raw = lines.readline()
-        answer = json.loads(raw.decode("utf-8"))
-        if "error" in answer:
-            error = answer["error"]
+        if not raw:
+            raise ConnectionError("the daemon closed the connection without answering")
+        try:
+            answer = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise ConnectionError("the daemon answered with something that is not JSON") from None
+        if not isinstance(answer, dict):
+            raise ConnectionError("the daemon answered with something that is not a JSON-RPC response")
+        error = answer.get("error")
+        if isinstance(error, dict):
             raise RpcCallError(error.get("code", 0), error.get("message", ""))
         return answer.get("result")
 

@@ -71,7 +71,13 @@ curl -s -X POST http://127.0.0.1:3000/api/rpc \
 ```sh
 python3 -m venv .venv
 .venv/bin/pip install -e .
+mkdir -p ~/.local/bin
+ln -sf "$PWD/.venv/bin/assistantd" ~/.local/bin/assistantd   # туда смотрит ExecStart юнита
 ```
+
+После обновления пакета в уже созданном `.venv` выполните `.venv/bin/pip install -e .` заново: иначе
+консольный скрипт `.venv/bin/assistantd` останется от прежней версии (модуль `python -m assistantd` новый
+и так).
 
 Пути (XDG):
 
@@ -86,7 +92,7 @@ python3 -m venv .venv
 .venv/bin/assistantd version
 ```
 
-Юнит systemd лежит в `systemd/assistantd.service` (`Type=notify`, `Restart=always`, `RestartSec=5`, `WatchdogSec=60`):
+Юнит systemd лежит в `systemd/assistantd.service` (`Type=notify`, `Restart=always`, `RestartSec=5`, `WatchdogSec=60`, `NoNewPrivileges=true`, `UMask=0077`); `ExecStart=%h/.local/bin/assistantd run`:
 
 ```sh
 install -Dm644 systemd/assistantd.service ~/.config/systemd/user/assistantd.service
@@ -113,8 +119,8 @@ CLI (`assistant`) говорит с демоном через сокет; код
 
 ## Чего здесь сознательно нет
 
-* Telegram — только исходящая доставка `sendMessage` и проверка `getMe` в `doctor`; входящий polling, команды и callback-кнопки не реализованы (это задача Python-демона по плану).
-* `run_script` / `systemctl` / песочница / systemd watchdog остаются за Python-демоном: веб-стенд не выполняет shell.
+* Telegram — в веб-стенде только исходящая доставка `sendMessage` и проверка `getMe` в `doctor`; входящий polling, команды и callback-кнопки реализованы в Python-демоне (`src/assistantd/`).
+* `run_script` / `systemctl` / песочница остаются за рамками стенда: веб-стенд не выполняет shell; `sd_notify` и systemd watchdog есть в Python-демоне.
 * Нет Jest/Vitest-раннера: 22 selftest-кейса запускаются в панели (раздел «Система») или через RPC `system.selftest`.
 * Панель не публикуется в сеть: HTTP API по умолчанию выключен, панель ограничена loopback.
 

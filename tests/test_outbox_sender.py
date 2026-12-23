@@ -342,3 +342,24 @@ async def test_a_sender_stopped_before_it_runs_returns_at_once(tmp_path):
 
 def test_the_sender_is_a_due_handler(tmp_path):
     assert isinstance(built(tmp_path, {}).sender, DueHandler)
+
+
+async def test_a_transport_that_swallows_the_cancellation_does_not_mark_the_message_sent(tmp_path):
+    entered = asyncio.Event()
+
+    class Swallowing:
+        async def send(self, payload):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return                                      # as a careless transport might
+
+    repo, sender = make(tmp_path, {"desktop": Swallowing()})
+    mid = repo.enqueue(channel="desktop", payload={"text": "x"}, now=T0)
+    task = asyncio.create_task(sender.process_due(T0))
+    await asyncio.wait_for(entered.wait(), 5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert repo.get(mid).status == "pending"                # it never left: not 'sent'

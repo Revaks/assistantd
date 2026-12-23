@@ -24,6 +24,14 @@ def failure(tmp_path):
     return exc.value
 
 
+@pytest.mark.parametrize("field", ["events_days", "runs_days", "audit_days", "outbox_sent_days",
+                                    "processed_messages_days"])
+def test_a_negative_retention_is_refused(tmp_path, field):
+    write(tmp_path / "policy.yaml", f"retention:\n  {field}: -1\n")
+    err = failure(tmp_path)
+    assert any(line.startswith(f"retention.{field}:") for line in err.errors), err.errors
+
+
 # --- tests from the plan ---------------------------------------------------
 
 

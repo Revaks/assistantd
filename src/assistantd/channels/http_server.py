@@ -7,6 +7,7 @@ import math
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from contextvars import ContextVar
 
 from aiohttp import web
 
@@ -14,6 +15,10 @@ from ..audit import AuditLogger
 from ..rpc import RpcDispatcher
 
 log = logging.getLogger(__name__)
+
+# The server whose handler the current task is running in; a reload coming through HTTP must
+# not stop that server from inside its own request.
+CURRENT_SERVER: ContextVar["HttpRpcServer | None"] = ContextVar("assistantd_http_server", default=None)
 
 MAX_BODY_BYTES = 1_048_576
 AUTH_FAILED = "http.auth_failed"
@@ -124,11 +129,14 @@ class HttpRpcServer:
             await runner.cleanup()
 
     async def _handle(self, request: web.Request) -> web.StreamResponse:
+        token = CURRENT_SERVER.set(self)
         try:
             return await self._answer(request)
         except Exception:
             log.exception("http rpc: a request could not be served")
             return web.json_response({"error": "internal error"}, status=500)
+        finally:
+            CURRENT_SERVER.reset(token)
 
     async def _answer(self, request: web.Request) -> web.StreamResponse:
         peer = _peer_address(request.remote)

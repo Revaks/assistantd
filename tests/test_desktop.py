@@ -175,6 +175,29 @@ async def test_the_real_runner_shows_a_text_starting_with_a_dash(tmp_path):
     assert seen.read_text() == "-5 degrees outside"
 
 
+async def test_a_cancelled_wait_kills_the_binary_too(tmp_path):
+    pid_file = tmp_path / "pid"
+    sleepy = script(tmp_path / "sleepy", f'sleep 30 &\necho $! > "{pid_file}"\nwait')
+    sending = asyncio.create_task(
+        DesktopChannel(enabled=True, binary=sleepy, timeout=30.0, env={}).send({"text": "hello"}))
+    for _ in range(200):
+        if pid_file.exists():
+            break
+        await asyncio.sleep(0.01)
+    pid = int(pid_file.read_text())
+    sending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(sending, 5.0)        # bounded: a binary that is not killed must fail, not hang
+    for _ in range(200):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError(f"the binary is still running as pid {pid}")
+
+
 async def test_a_binary_that_does_not_answer_is_given_up_and_killed_with_what_it_started(tmp_path):
     pid_file = tmp_path / "pid"
     # The binary is a wrapper whose real work is a child of its own: both have to go.

@@ -46,7 +46,7 @@ async def test_cli_end_to_end_against_daemon(tmp_path, capsys):
         res = await asyncio.to_thread(main, ["status"], client_factory=lambda: ControlClient(p.socket_path))
         assert res == 0 and "0.1.0" in capsys.readouterr().out
     finally:
-        await d.stop()
+        await asyncio.wait_for(d.stop(), 5.0)             # bounded, as every wait in these tests
 
 
 # --- own tests -------------------------------------------------------------
@@ -86,7 +86,10 @@ async def until(condition, seconds=5.0, what="the condition"):
 def answering(answer):
     async def serve(reader, writer):
         try:
-            line = await reader.readline()
+            try:
+                line = await asyncio.wait_for(reader.readline(), 1.0)   # bounded: a request without its newline
+            except TimeoutError:                                         # must not hang the server of a test
+                return
             if line:
                 writer.write(answer(line))
                 await writer.drain()
@@ -233,6 +236,21 @@ def test_a_socket_nobody_listens_on_is_an_os_error(tmp_path):
         ControlClient(tmp_path / "missing.sock").call("system.status")
 
 
+@pytest.mark.parametrize("reply", [b"", b"not json\n", b"[]\n", b"null\n", b'{"jsonrpc": "2.0", "id": 1, "result": "x"'])
+async def test_a_broken_answer_is_a_transport_error_not_a_crash(tmp_path, capsys, reply):
+    sock = tmp_path / "c.sock"
+    server = await asyncio.start_unix_server(answering(lambda line: reply), path=str(sock))
+    try:
+        with pytest.raises(OSError):
+            await asyncio.to_thread(ControlClient(sock).call, "system.status")
+        code = await asyncio.to_thread(main, ["status"], client_factory=lambda: ControlClient(sock))
+        assert code == 1
+        assert "cannot reach the daemon" in capsys.readouterr().err
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
 async def test_a_daemon_that_never_answers_times_out(tmp_path):
     sock = tmp_path / "c.sock"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -314,4 +332,4 @@ async def test_the_cli_drives_a_live_daemon(tmp_path, capsys):
         assert await run("reminders", "add", "x") == 2              # not a command: argparse says no
         capsys.readouterr()
     finally:
-        await d.stop()
+        await asyncio.wait_for(d.stop(), 5.0)

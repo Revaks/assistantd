@@ -97,6 +97,7 @@ class FakeTelegram:
     """Stands for the TelegramChannel: no polling, no network, a memory of what it was asked."""
 
     made = []
+    start_error = None
 
     def __init__(self, *, token, allowed_user_ids, handler, meta, **options):
         self.token, self.allowed_user_ids, self.handler, self.meta = token, set(allowed_user_ids), handler, meta
@@ -107,6 +108,8 @@ class FakeTelegram:
         FakeTelegram.made.append(self)
 
     async def start(self):
+        if FakeTelegram.start_error is not None:
+            raise FakeTelegram.start_error
         self.started += 1
 
     async def stop(self):
@@ -124,6 +127,7 @@ class FakeTelegram:
 @pytest.fixture
 def fake_telegram(monkeypatch):
     FakeTelegram.made = []
+    FakeTelegram.start_error = None
     monkeypatch.setattr(daemon_module, "TelegramChannel", FakeTelegram)
     return FakeTelegram
 
@@ -926,7 +930,14 @@ async def test_run_daemon_starts_reloads_on_sighup_and_stops_on_sigterm(tmp_path
         assert switched, "SIGHUP did not reload the configuration"
         write_policy(p, "desktop:\n  enabled: maybe\n")
         proc.send_signal(signal.SIGHUP)                        # a bad reload: the daemon stays, the good config stays
-        await asyncio.sleep(0.3)
+        seen = b""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + 10.0
+        while b"configuration was not reloaded" not in seen:   # wait for the line, not for a guessed pause
+            assert loop.time() < end, "the refused SIGHUP reload was not logged"
+            line = await asyncio.wait_for(proc.stdout.readline(), max(0.1, end - loop.time()))
+            assert line, "the daemon went away before it logged the refused reload"
+            seen += line
         assert proc.returncode is None
         assert (await rpc(p.socket_path, "system.status"))["result"]["channels"]["desktop"] is False
         proc.send_signal(signal.SIGTERM)
@@ -935,8 +946,8 @@ async def test_run_daemon_starts_reloads_on_sighup_and_stops_on_sigterm(tmp_path
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
-    out, err = await proc.communicate()
-    assert b"configuration was not reloaded" in out                      # the refused SIGHUP reload is in the log
+    out = seen + await proc.stdout.read()
+    err = await proc.stderr.read()
     assert b"Traceback" not in err
     assert db_rows(p, "SELECT value FROM meta WHERE key = 'last_shutdown_clean'") == [("1",)]
     assert not p.socket_path.exists()
@@ -981,3 +992,288 @@ def test_the_daemon_entry_knows_version_run_help_and_nothing_else(capsys, monkey
     monkeypatch.setattr(main_module, "run_daemon", fake_run_daemon)
     monkeypatch.setattr(main_module, "default_paths", lambda: "the-paths")
     assert main_module.main(["run"]) == 0 and seen == {"paths": "the-paths"}
+
+
+# --- what the review of the branch found ------------------------------------
+
+
+HTTP_TOKEN_2 = "j" * 48
+
+
+async def test_a_config_reload_coming_through_http_restarts_the_server_after_the_answer(tmp_path):
+    p = paths(tmp_path)
+    write_secret(p, "api_token", HTTP_TOKEN)
+    port, other = free_port(), free_port()
+    write_policy(p, http_policy(port))
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        write_policy(p, http_policy(other))
+        write_secret(p, "api_token", HTTP_TOKEN_2)
+        reload_body = '{"jsonrpc":"2.0","id":1,"method":"config.reload","params":{}}'
+        status, text = await http_rpc(port, reload_body, auth=f"Bearer {HTTP_TOKEN}")
+        assert status == 200
+        assert json.loads(text)["result"] == {"reloaded": True, "config_hash": d.snapshot.config_hash}
+
+        async def answers(on_port, token):
+            try:
+                status, _ = await http_rpc(on_port, STATUS_BODY, auth=f"Bearer {token}")
+                return status == 200
+            except ClientConnectorError:
+                return False
+
+        loop = asyncio.get_running_loop()
+        end = loop.time() + 5.0
+        while not await answers(other, HTTP_TOKEN_2):         # the new server comes up right after the answer
+            assert loop.time() < end, "the new HTTP server did not come up"
+            await asyncio.sleep(0.02)
+        assert not await answers(port, HTTP_TOKEN_2)          # the old port is closed
+        assert not await answers(other, HTTP_TOKEN)           # and the old token is no longer accepted
+        checks = {c["name"]: c for c in await d.run_doctor()}
+        assert checks["http_server"] == {"name": "http_server", "ok": True, "detail": f"127.0.0.1:{other}"}
+    finally:
+        await stopped(d)
+
+
+async def test_a_reminder_overdue_by_half_a_minute_is_still_missed_at_start(tmp_path):
+    p = paths(tmp_path)
+    d0 = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d0.start(); await stopped(d0)
+    now = utc_now()
+    db_exec(p, "INSERT INTO reminders (text, due_at, created_at, created_by) VALUES ('soon', ?, ?, 'user')",
+            (format_utc(now - timedelta(seconds=30)), format_utc(now - timedelta(minutes=5))))
+    tr = FakeTransport()
+    d = Daemon(p, outbox_transports={"desktop": tr}, notify=lambda s: None)
+    await d.start()
+    try:
+        await until(lambda: len(tr.sent) == 1, what="the missed reminder")
+    finally:
+        await stopped(d)
+    assert tr.sent[0]["text"].startswith("⏰ Пропущено") and tr.sent[0]["severity"] == "warning"
+    assert db_rows(p, "SELECT text, status, misfire FROM reminders") == [("soon", "notified", 1)]
+
+
+async def test_a_stop_that_arrives_while_start_is_running_stops_the_daemon(tmp_path, monkeypatch):
+    p = paths(tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = daemon_module.UnixRpcServer.start
+
+    async def slow(self):
+        entered.set()
+        await release.wait()
+        await original(self)
+
+    monkeypatch.setattr(daemon_module.UnixRpcServer, "start", slow)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    starting = asyncio.create_task(d.start())
+    await asyncio.wait_for(entered.wait(), 5.0)
+    stopping = asyncio.create_task(d.stop())
+    await asyncio.sleep(0.05)
+    assert not stopping.done()                           # it waits for the start to finish
+    release.set()
+    await asyncio.wait_for(starting, 5.0)
+    await asyncio.wait_for(stopping, 5.0)
+    assert not p.socket_path.exists()
+    assert db_rows(p, "SELECT value FROM meta WHERE key = 'last_shutdown_clean'") == [("1",)]
+
+
+async def test_a_second_start_while_the_first_is_still_running_is_refused(tmp_path, monkeypatch):
+    p = paths(tmp_path)
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = daemon_module.UnixRpcServer.start
+
+    async def slow(self):
+        entered.set()
+        await release.wait()
+        await original(self)
+
+    monkeypatch.setattr(daemon_module.UnixRpcServer, "start", slow)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    starting = asyncio.create_task(d.start())
+    try:
+        await asyncio.wait_for(entered.wait(), 5.0)
+        with pytest.raises(RuntimeError, match="already"):
+            await d.start()
+    finally:
+        release.set()
+    await asyncio.wait_for(starting, 5.0)
+    await stopped(d)
+
+
+async def test_a_second_daemon_on_the_same_paths_is_refused(tmp_path):
+    p = paths(tmp_path)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        second = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+        with pytest.raises(RuntimeError, match="already running"):
+            await second.start()
+        assert p.socket_path.exists()                    # the first daemon's socket is still its own
+    finally:
+        await stopped(d)
+    third = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await third.start()                                  # the lock went away with the first daemon
+    await stopped(third)
+
+
+async def test_the_daemon_refuses_to_run_as_root(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon_module.os, "geteuid", lambda: 0)
+    p = paths(tmp_path)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    with pytest.raises(RuntimeError, match="root"):
+        await d.start()
+    assert not p.data_dir.exists()                       # refused before anything was created
+
+
+async def test_a_transport_that_swallows_the_cancellation_does_not_mark_the_message_sent(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon_module, "SHUTDOWN_GRACE", 0.1)
+
+    class Swallowing:
+        def __init__(self):
+            self.entered = asyncio.Event()
+
+        async def send(self, payload):
+            self.entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return                                   # as a careless transport might
+
+    p = paths(tmp_path)
+    sw = Swallowing()
+    d = Daemon(p, outbox_transports={"desktop": sw}, notify=lambda s: None)
+    await d.start()
+    try:
+        await rpc(p.socket_path, "reminders.add", {"text": "tea", "in": "0s"})
+        await asyncio.wait_for(sw.entered.wait(), 5.0)
+        await stopped(d)
+    finally:
+        await stopped(d)
+    assert db_rows(p, "SELECT status FROM outbox") == [("pending",)]     # it never left: not 'sent'
+
+
+async def test_stop_does_not_wait_forever_for_a_transport_that_ignores_its_cancellation(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon_module, "SHUTDOWN_GRACE", 0.1)
+    monkeypatch.setattr(daemon_module, "SHUTDOWN_CANCEL_WAIT", 0.1)
+
+    class Stubborn:
+        def __init__(self):
+            self.entered = asyncio.Event()
+
+        async def send(self, payload):
+            self.entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.Event().wait()             # ignores it once; a second cancellation ends it
+
+    p = paths(tmp_path)
+    stubborn = Stubborn()
+    d = Daemon(p, outbox_transports={"desktop": stubborn}, notify=lambda s: None)
+    await d.start()
+    try:
+        await rpc(p.socket_path, "reminders.add", {"text": "tea", "in": "0s"})
+        await asyncio.wait_for(stubborn.entered.wait(), 5.0)
+        started = asyncio.get_running_loop().time()
+        await stopped(d)
+        assert asyncio.get_running_loop().time() - started < 1.5
+    finally:
+        await stopped(d)
+    assert db_rows(p, "SELECT value FROM meta WHERE key = 'last_shutdown_clean'") == [("1",)]
+
+
+async def test_a_reload_after_the_stop_is_refused(tmp_path):
+    p = paths(tmp_path)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    await stopped(d)
+    with pytest.raises(RuntimeError):
+        await d.reload_config()
+    with pytest.raises(RuntimeError):
+        await d.run_doctor()
+
+
+async def test_two_reloads_at_once_do_not_race(tmp_path):
+    p = paths(tmp_path)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        first, second = await asyncio.gather(d.reload_config(), d.reload_config())
+        assert first.config_hash == second.config_hash == d.snapshot.config_hash
+    finally:
+        await stopped(d)
+
+
+async def test_a_symlinked_directory_is_refused_and_its_target_is_not_touched(tmp_path):
+    p = paths(tmp_path)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    p.runtime_dir.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(target, p.runtime_dir)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    with pytest.raises(RuntimeError, match="symbolic link"):
+        await d.start()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755  # not tightened through the link
+    assert not p.db_path.exists()
+
+
+async def test_an_existing_directory_of_our_own_is_made_private(tmp_path):
+    p = paths(tmp_path)
+    p.data_dir.mkdir(parents=True)
+    os.chmod(p.data_dir, 0o755)
+    p.runtime_dir.mkdir(parents=True)
+    os.chmod(p.runtime_dir, 0o755)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        assert stat.S_IMODE(p.data_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(p.runtime_dir.stat().st_mode) == 0o700
+    finally:
+        await stopped(d)
+
+
+async def test_doctor_rechecks_the_api_token_file(tmp_path):
+    p = paths(tmp_path)
+    write_secret(p, "api_token", HTTP_TOKEN)
+    port = free_port()
+    write_policy(p, http_policy(port))
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        checks = {c["name"]: c for c in await d.run_doctor()}
+        assert checks["api_token"] == {"name": "api_token", "ok": True, "detail": "configured"}
+        token_file = p.config_dir / "secrets" / "api_token"
+        os.chmod(token_file, 0o644)
+        checks = {c["name"]: c for c in await d.run_doctor()}
+        assert checks["api_token"]["ok"] is False and "mode 0644" in checks["api_token"]["detail"]
+        os.chmod(token_file, 0o600)
+        token_file.write_text("short")
+        checks = {c["name"]: c for c in await d.run_doctor()}
+        assert checks["api_token"] == {"name": "api_token", "ok": False, "detail": "token is shorter than 32 bytes"}
+        token_file.unlink()
+        checks = {c["name"]: c for c in await d.run_doctor()}
+        assert checks["api_token"] == {"name": "api_token", "ok": False, "detail": "file does not exist"}
+    finally:
+        await stopped(d)
+
+
+async def test_a_telegram_channel_that_fails_to_start_is_reported_off_and_not_used(tmp_path, fake_telegram):
+    p = telegram_paths(tmp_path, token="token-one")
+    tr = FakeTransport()
+    d = Daemon(p, outbox_transports={"desktop": tr}, notify=lambda s: None)
+    await d.start()
+    try:
+        write_secret(p, "telegram_token", "token-two")
+        fake_telegram.start_error = RuntimeError("bad token")
+        await d.reload_config()                          # the old one stopped, the new one did not start
+        assert (await rpc(p.socket_path, "system.status"))["result"]["channels"] == {"desktop": True, "telegram": False}
+        checks = {c["name"]: c for c in await d.run_doctor()}
+        assert checks["telegram"] == {"name": "telegram", "ok": False, "detail": "not running"}
+        await rpc(p.socket_path, "reminders.add", {"text": "tea", "in": "0s"})
+        await until(lambda: db_rows(p, "SELECT status FROM reminders") == [("notified",)], what="the reminder")
+        await asyncio.sleep(0.05)
+        assert db_rows(p, "SELECT COUNT(*) FROM outbox WHERE channel = 'telegram'") == [(0,)]
+        assert any("Telegram" in m["text"] for m in tr.sent)       # the alert went to the desktop
+    finally:
+        await stopped(d)
