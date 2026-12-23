@@ -124,6 +124,7 @@ class Daemon:
         self._started = False
         self._lock_fd: int | None = None
         self._reload_lock = asyncio.Lock()
+        self._http_start_lock = asyncio.Lock()
         self._deferred_restarts: set[asyncio.Task[None]] = set()
         self._desktop_enabled = False
         self._telegram_enabled = False
@@ -183,11 +184,14 @@ class Daemon:
             raise RuntimeError(f"{lock_path} could not be opened for locking "
                                f"({exc.strerror or type(exc).__name__})") from None
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            raise RuntimeError("another assistantd is already running") from None
-        os.fchmod(fd, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("another assistantd is already running") from None
+            os.fchmod(fd, 0o600)
+        except BaseException:
+            os.close(fd)                                 # never leave the descriptor behind half-taken
+            raise
         self._lock_fd = fd
 
     def _release_lock(self) -> None:
@@ -287,7 +291,8 @@ class Daemon:
                              token=self._snapshot.api_token, allowed_cidrs=list(http.allowed_cidrs), audit=self._audit)
 
     def _telegram_on(self) -> bool:
-        """Configured and really there: a channel whose start failed stays off until the next reload."""
+        """Configured and really there: a channel whose start failed stays off until the Telegram
+        settings change in a reload or the daemon restarts."""
         return self._telegram_enabled and self._telegram is not None
 
     def _channels_status(self) -> dict[str, Any]:
@@ -369,7 +374,8 @@ class Daemon:
 
     async def _shutdown(self) -> None:
         self._notify("STOPPING=1")
-        await self._cancel_deferred_restarts()
+        await self._let_reload_finish()
+        await self._settle_deferred_restarts()
         await self._stop_servers()
         if self._scheduler is not None:
             self._scheduler.stop()
@@ -383,6 +389,9 @@ class Daemon:
             _done, stubborn = await asyncio.wait(workers, timeout=SHUTDOWN_CANCEL_WAIT)
             for _task in stubborn:
                 log.error("assistantd: a worker did not stop after its cancellation; going on without it")
+            for task in workers:
+                if task.done() and not task.cancelled():
+                    task.exception()                     # taken, so asyncio does not warn about it later
         periodic = [task for task in (self._housekeeping_task, self._watchdog_task) if task is not None]
         for task in periodic:
             task.cancel()
@@ -393,21 +402,34 @@ class Daemon:
                 await self._telegram.stop()
             except Exception:
                 log.exception("assistantd: the Telegram channel did not stop cleanly")
-        if self._db is not None:
-            try:
-                if self._meta is not None:
-                    self._meta.set(CLEAN_SHUTDOWN_KEY, "1")
-            except Exception:
-                log.exception("assistantd: the clean shutdown marker could not be stored")
-            finally:
-                self._db.close()
-        self._release_lock()
+        try:
+            if self._db is not None:
+                try:
+                    if self._meta is not None:
+                        self._meta.set(CLEAN_SHUTDOWN_KEY, "1")
+                except Exception:
+                    log.exception("assistantd: the clean shutdown marker could not be stored")
+                finally:
+                    self._db.close()
+        finally:
+            self._release_lock()
 
-    async def _cancel_deferred_restarts(self) -> None:
+    async def _let_reload_finish(self) -> None:
+        """A reload that is under way ends before its servers are stopped and the database closed."""
+        try:
+            await asyncio.wait_for(self._reload_lock.acquire(), timeout=SHUTDOWN_GRACE)
+        except TimeoutError:
+            log.error("assistantd: a configuration reload did not finish within the shutdown grace")
+            return
+        self._reload_lock.release()
+
+    async def _settle_deferred_restarts(self) -> None:
+        """A deferred HTTP restart stops its old server; the stop event is set, so it starts no new one."""
         tasks = [task for task in self._deferred_restarts if not task.done()]
-        for task in tasks:
-            task.cancel()
         if tasks:
+            _done, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE)
+            for task in pending:
+                task.cancel()
             await asyncio.wait(tasks, timeout=SHUTDOWN_CANCEL_WAIT)
         self._deferred_restarts.clear()
 
@@ -437,10 +459,12 @@ class Daemon:
             except Exception:
                 log.exception("assistantd: the Telegram channel did not stop cleanly")
         await self._stop_servers()
-        if self._db is not None:
-            self._db.close()
-        self._release_lock()
-        self._snapshot, self._loader = None, None        # as before start(): nothing is left to be asked of
+        try:
+            if self._db is not None:
+                self._db.close()
+        finally:
+            self._release_lock()
+            self._snapshot, self._loader = None, None    # as before start(): nothing is left to be asked of
 
     # --- reload --------------------------------------------------------------
 
@@ -449,6 +473,8 @@ class Daemon:
         if not self._started or self._stop_event.is_set():
             raise RuntimeError("the daemon is not running")
         async with self._reload_lock:                    # one reload at a time: two would race for the servers
+            if self._stop_event.is_set():                # a stop may have begun while this reload waited
+                raise RuntimeError("the daemon is not running")
             return await self._reload_locked()
 
     async def _reload_locked(self) -> ConfigSnapshot:
@@ -486,29 +512,34 @@ class Daemon:
             self._transports.update(self._injected)
 
     async def _restart_http(self, snapshot: ConfigSnapshot) -> None:
-        old, self._http_server = self._http_server, None
+        old = self._http_server
         if old is not None and CURRENT_SERVER.get() is old:
             # The reload came through this very server: awaiting its stop here would wait for this
             # very request. The restart runs as a task of its own once the answer is on its way.
             self._defer(self._deferred_http_restart(old))
             return
         if old is not None:
-            try:
-                await old.stop()
-            except Exception:
-                log.exception("assistantd: the HTTP server did not stop cleanly")
+            await self._stop_http(old)
         if snapshot.policy.network.http.enabled:
             await self._start_http_server()
 
     async def _deferred_http_restart(self, old: HttpRpcServer) -> None:
-        try:
-            await old.stop()
-        except Exception:
-            log.exception("assistantd: the HTTP server did not stop cleanly")
+        await self._stop_http(old)
         if self._stop_event.is_set() or not self._snapshot.policy.network.http.enabled:
             return
         if self._http_server is None:                    # a later reload may have started one already
             await self._start_http_server()
+
+    async def _stop_http(self, server: HttpRpcServer) -> None:
+        """Stop the server while it stays ours until it has really stopped: a stop cut short by
+        the daemon's own shutdown finds it in `self._http_server` and waits for the same end."""
+        try:
+            await server.stop()
+        except Exception:
+            log.exception("assistantd: the HTTP server did not stop cleanly")
+        finally:
+            if self._http_server is server:
+                self._http_server = None
 
     def _defer(self, coroutine: Any) -> None:
         task = asyncio.ensure_future(coroutine)
@@ -516,14 +547,17 @@ class Daemon:
         task.add_done_callback(self._deferred_restarts.discard)
 
     async def _start_http_server(self) -> None:
-        server = self._make_http_server()
-        try:
-            await server.start()
-        except Exception as exc:
-            log.exception("assistantd: the HTTP server could not be started")
-            self._alert(f"assistantd: HTTP-сервер не запущен ({type(exc).__name__})", severity="critical")
-            return
-        self._http_server = server
+        async with self._http_start_lock:                # one start at a time: a deferred restart and a reload
+            if self._http_server is not None or self._stop_event.is_set():
+                return
+            server = self._make_http_server()
+            try:
+                await server.start()
+            except Exception as exc:
+                log.exception("assistantd: the HTTP server could not be started")
+                self._alert(f"assistantd: HTTP-сервер не запущен ({type(exc).__name__})", severity="critical")
+                return
+            self._http_server = server
 
     async def _restart_telegram(self, snapshot: ConfigSnapshot) -> None:
         old, self._telegram, self._telegram_handler = self._telegram, None, None
@@ -682,6 +716,9 @@ async def run_daemon(paths: DataPaths) -> int:
         await daemon.run()
     except ConfigError as exc:
         log.error("assistantd: invalid configuration: %s", "; ".join(exc.errors))
+        return 1
+    except RuntimeError as exc:
+        log.error("assistantd: cannot start: %s", exc)      # root, a second instance, a symlinked path
         return 1
     finally:
         for signum, _handler in handlers:

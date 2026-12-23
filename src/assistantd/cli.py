@@ -40,10 +40,14 @@ class ControlClient:
             raise ConnectionError("the daemon answered with something that is not JSON") from None
         if not isinstance(answer, dict):
             raise ConnectionError("the daemon answered with something that is not a JSON-RPC response")
-        error = answer.get("error")
-        if isinstance(error, dict):
+        if "error" in answer:
+            error = answer["error"]
+            if not isinstance(error, dict):
+                raise ConnectionError("the daemon answered with something that is not a JSON-RPC error object")
             raise RpcCallError(error.get("code", 0), error.get("message", ""))
-        return answer.get("result")
+        if "result" not in answer:
+            raise ConnectionError("the daemon answered without a result")
+        return answer["result"]
 
 
 def _parser() -> argparse.ArgumentParser:

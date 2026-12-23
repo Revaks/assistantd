@@ -236,7 +236,8 @@ def test_a_socket_nobody_listens_on_is_an_os_error(tmp_path):
         ControlClient(tmp_path / "missing.sock").call("system.status")
 
 
-@pytest.mark.parametrize("reply", [b"", b"not json\n", b"[]\n", b"null\n", b'{"jsonrpc": "2.0", "id": 1, "result": "x"'])
+@pytest.mark.parametrize("reply", [b"", b"not json\n", b"[]\n", b"null\n", b'{"jsonrpc": "2.0", "id": 1, "result": "x"',
+                                     b'{"error": "boom"}\n', b'{"jsonrpc": "2.0", "id": 1}\n'])
 async def test_a_broken_answer_is_a_transport_error_not_a_crash(tmp_path, capsys, reply):
     sock = tmp_path / "c.sock"
     server = await asyncio.start_unix_server(answering(lambda line: reply), path=str(sock))

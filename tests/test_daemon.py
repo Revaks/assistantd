@@ -848,6 +848,8 @@ async def test_stop_does_not_wait_forever_for_a_send_in_flight(tmp_path, monkeyp
         await stopped(d)
     assert db_rows(p, "SELECT value FROM meta WHERE key = 'last_shutdown_clean'") == [("1",)]
     assert db_rows(p, "SELECT status FROM outbox") == [("pending",)]          # not lost: the next start sends it
+    names = [task.get_coro().__qualname__ for task in asyncio.all_tasks()]
+    assert not [name for name in names if "OutboxSender.run" in name or "Scheduler.run" in name]
 
 
 async def test_a_send_in_flight_finishes_within_the_grace(tmp_path, monkeypatch):
@@ -1027,8 +1029,10 @@ async def test_a_config_reload_coming_through_http_restarts_the_server_after_the
         while not await answers(other, HTTP_TOKEN_2):         # the new server comes up right after the answer
             assert loop.time() < end, "the new HTTP server did not come up"
             await asyncio.sleep(0.02)
-        assert not await answers(port, HTTP_TOKEN_2)          # the old port is closed
-        assert not await answers(other, HTTP_TOKEN)           # and the old token is no longer accepted
+        with pytest.raises(ClientConnectorError):
+            await http_rpc(port, STATUS_BODY, auth=f"Bearer {HTTP_TOKEN_2}")  # the old port is closed
+        status, _ = await http_rpc(other, STATUS_BODY, auth=f"Bearer {HTTP_TOKEN}")
+        assert status == 401                                  # and the old token is no longer accepted
         checks = {c["name"]: c for c in await d.run_doctor()}
         assert checks["http_server"] == {"name": "http_server", "ok": True, "detail": f"127.0.0.1:{other}"}
     finally:
@@ -1098,6 +1102,8 @@ async def test_a_second_start_while_the_first_is_still_running_is_refused(tmp_pa
         release.set()
     await asyncio.wait_for(starting, 5.0)
     await stopped(d)
+    # the refused second start left the first one alone: it started, served and stopped cleanly
+    assert db_rows(p, "SELECT value FROM meta WHERE key = 'last_shutdown_clean'") == [("1",)]
 
 
 async def test_a_second_daemon_on_the_same_paths_is_refused(tmp_path):
@@ -1277,3 +1283,108 @@ async def test_a_telegram_channel_that_fails_to_start_is_reported_off_and_not_us
         assert any("Telegram" in m["text"] for m in tr.sent)       # the alert went to the desktop
     finally:
         await stopped(d)
+
+
+# --- what the re-review found -------------------------------------------------
+
+
+async def test_a_stop_right_after_an_http_reload_leaves_no_server_listening(tmp_path):
+    p = paths(tmp_path)
+    write_secret(p, "api_token", HTTP_TOKEN)
+    port, other = free_port(), free_port()
+    write_policy(p, http_policy(port))
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        write_policy(p, http_policy(other))
+        reload_body = '{"jsonrpc":"2.0","id":1,"method":"config.reload","params":{}}'
+        status, _ = await http_rpc(port, reload_body, auth=f"Bearer {HTTP_TOKEN}")
+        assert status == 200
+        await stopped(d)                                   # right after the answer: the deferred restart is cut short
+    finally:
+        await stopped(d)
+    for closed_port in (port, other):
+        with pytest.raises(ClientConnectorError):
+            await http_rpc(closed_port, STATUS_BODY, auth=f"Bearer {HTTP_TOKEN}")
+
+
+async def test_two_reloads_changing_the_http_port_at_once_end_with_one_server(tmp_path):
+    p = paths(tmp_path)
+    write_secret(p, "api_token", HTTP_TOKEN)
+    port, other = free_port(), free_port()
+    write_policy(p, http_policy(port))
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        write_policy(p, http_policy(other))
+        first, second = await asyncio.gather(d.reload_config(), d.reload_config())
+        assert first.config_hash == second.config_hash == d.snapshot.config_hash
+        status, _ = await http_rpc(other, STATUS_BODY, auth=f"Bearer {HTTP_TOKEN}")
+        assert status == 200
+        checks = {c["name"]: c for c in await d.run_doctor()}
+        assert checks["http_server"] == {"name": "http_server", "ok": True, "detail": f"127.0.0.1:{other}"}
+        assert db_rows(p, "SELECT COUNT(*) FROM outbox") == [(0,)]     # no critical alert about a failed start
+    finally:
+        await stopped(d)
+
+
+async def test_a_reload_that_waited_for_another_does_not_run_after_the_stop(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon_module, "SHUTDOWN_GRACE", 2.0)
+    p = paths(tmp_path)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        await d._reload_lock.acquire()                      # white-box: another reload is in flight
+        waiting = asyncio.create_task(d.reload_config())
+        await asyncio.sleep(0.01)                           # it passed the first check and waits for the lock
+        stopping = asyncio.create_task(d.stop())            # the stop begins while it waits
+        await asyncio.sleep(0.01)
+        d._reload_lock.release()
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(waiting, 5.0)
+        await asyncio.wait_for(stopping, 5.0)
+    finally:
+        if d._reload_lock.locked():
+            d._reload_lock.release()
+        await stopped(d)
+
+
+async def test_a_failed_start_releases_the_lock(tmp_path):
+    p = paths(tmp_path)
+    write_policy(p, "desktop:\n  enabled: maybe\n")
+    broken = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    with pytest.raises(ConfigError):
+        await broken.start()
+    write_policy(p, "desktop:\n  enabled: true\n")
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()                                          # the lock went away with the failed start
+    await stopped(d)
+
+
+async def test_a_startup_alert_reaches_telegram_too(tmp_path, fake_telegram):
+    p = telegram_paths(tmp_path)
+    d0 = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d0.start(); await stopped(d0)
+    db_exec(p, "UPDATE meta SET value = '0' WHERE key = 'last_shutdown_clean'")
+    tr = FakeTransport()
+    d = Daemon(p, outbox_transports={"desktop": tr}, notify=lambda s: None)
+    await d.start()
+    try:
+        tg = fake_telegram.made[-1]
+        await until(lambda: any("перезапуск после сбоя" in m["text"] for m in tg.sent), what="the telegram alert")
+        assert any("перезапуск после сбоя" in m["text"] for m in tr.sent)
+    finally:
+        await stopped(d)
+
+
+async def test_run_daemon_returns_one_when_start_is_refused(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(daemon_module, "configure_logging", lambda *args, **kwargs: None)
+    p = paths(tmp_path)
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    p.runtime_dir.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(target, p.runtime_dir)
+    with caplog.at_level(logging.ERROR, logger="assistantd.daemon"):
+        assert await run_daemon(p) == 1
+    assert any("symbolic link" in record.getMessage() for record in caplog.records)
+    assert all(record.exc_info is None for record in caplog.records)
