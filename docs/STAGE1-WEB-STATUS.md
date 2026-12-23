@@ -25,7 +25,7 @@
 | 10 | Несогласованность валидации | закрыто: `due_at >= now` для обоих полей, `in: "0s"` разрешён, прошедший `at` отклоняется; лимит текста — из policy (default 4096) |
 | 11 | Журнал растёт без ограничения | закрыто: `Housekeeping.runOnce()` по `retention` (events 30д, runs 90д, audit 180д, outbox sent 7д, processed 7д), автозапуск по циклу ядра + кнопка в панели |
 | 12 | Панель — только локальный клиент | закрыто для веб-стенда: HTTP API `/api/rpc` по умолчанию выключен; включается policy; bearer-токен `timingSafeEqual`, CIDR по реальному peer IP от `server.mjs` (`X-Forwarded-For` игнорируется), 401/403/429/413, аудит с редакцией; панель `/`, `/api/control`, `/api/events` — только loopback (opt-in `ASSISTANTD_ALLOW_REMOTE_PANEL=1`); `system.api_token` только из loopback; `ASSISTANTD_WEB_TOKEN` fail-closed; cookie валидируется как UUID |
-| 13 | Тестов нет | частично: 22 selftest-кейса проходят (`system.selftest`, проверено 22/22), Jest/Vitest-раннер и тесты UI не добавлены |
+| 13 | Тестов нет | закрыто для стенда: `npm test` (Vitest, 56 тестов) — 22 selftest-кейса отдельными тестами, HTTP API `/api/rpc` (401/403/429/413, подделка XFF), валидация policy с вложенным `extra=forbid`, редакция секретов, snooze-outbox; браузерных тестов UI нет |
 
 ## Что исправлено при интеграции zip1
 
@@ -41,6 +41,8 @@
 
 ## Проверено
 
+- `npm test` (Vitest): 56 тестов в `tests/web/` — 22 selftest-кейса, `/api/rpc`, policy, редакция секретов, snooze-outbox; без PostgreSQL и сети.
+
 - `npm install` (сгенерирован `package-lock.json`) + `npx next typegen` + `npm run typecheck` + `npm run lint` + `npm run build` — успешно.
 - `system.selftest` через запущенный `server.mjs` — 22/22 passed.
 - curl: `/api/rpc` выключен → 503; с включённой policy: валидный токен → 200, без токена → 401, подделка `X-Forwarded-For`/`x-assistantd-peer-ip` → 403, 10 неверных токенов → 401×10, затем 429; режим демона без `ASSISTANTD_WEB_TOKEN` → 401.
@@ -52,4 +54,4 @@
 3. Telegram-канал: в стенде только исходящий `sendMessage`/`getMe`; входящий polling, allowlist-команды и callback-кнопки не реализованы.
 4. Мониторинг, правила, jobs (Этапы 2–4) и LLM-слой (Этап 5).
 5. Убрать дублирующее TS-ядро стенда, когда панель станет клиентом HTTP JSON-RPC Python-демона; в режиме демона сейчас проксируются только напоминания/outbox, а policy/аудит HTTP-панели остаются в памяти Next-процесса.
-6. Автотесты (Jest/Vitest) и тесты UI: сейчас только встроенные 22 selftest-кейса.
+6. Тесты: Vitest-набор (`npm test`) есть; браузерных тестов UI нет.
