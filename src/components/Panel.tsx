@@ -86,6 +86,8 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
   const [notificationsEnabled, setNotificationsEnabled] = useState(false);
 
   const webTokenRef = useRef<string | null>(null);
+  const daemonRef = useRef(false);
+  const tokenGeneration = useRef(0);
   const refreshInFlight = useRef(false);
   const refreshQueued = useRef(false);
   const toastId = useRef(0);
@@ -94,6 +96,10 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
   useEffect(() => {
     webTokenRef.current = webToken;
   }, [webToken]);
+
+  useEffect(() => {
+    daemonRef.current = status?.mode === "daemon";
+  }, [status?.mode]);
 
   useEffect(() => queue.current.onDepthChange(setQueueSize), []);
 
@@ -123,15 +129,38 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
     }
     refreshInFlight.current = true;
     try {
+      const token = webTokenRef.current;
+      const daemon = daemonRef.current;
+      const generation = tokenGeneration.current;
+      // статус в daemon-режиме отдаётся только с проверенным web-токеном (GET проверяет его так же)
+      const headers: Record<string, string> = token ? { "x-assistantd-token": token } : {};
+      // короткий токен заведомо не примет verifyWebToken — не шлём RPC
+      const authed = !daemon || (token !== null && token.length >= 32);
       const [statusData, rem, out, aud] = await Promise.all([
-        fetch("/api/control", { credentials: "same-origin" })
+        fetch("/api/control", { credentials: "same-origin", headers })
           .then((r) => (r.ok ? (r.json() as Promise<StatusSnapshot>) : null))
           .catch(() => null),
-        rpcCall<Reminder[]>("reminders.list", { status: "all", limit: 60 }, webTokenRef.current).catch(() => null),
-        rpcCall<OutboxRow[]>("outbox.list", { status: "all", limit: 60 }, webTokenRef.current).catch(() => null),
-        rpcCall<AuditRow[]>("audit.list", { limit: 80 }, webTokenRef.current).catch(() => null),
+        authed
+          ? rpcCall<Reminder[]>("reminders.list", { status: "all", limit: 60 }, token).catch(() => null)
+          : Promise.resolve(null),
+        // outbox.list/audit.list Python-демон не отдаёт — не шлём заведомо -32601 каждые 5 с
+        authed && !daemon
+          ? rpcCall<OutboxRow[]>("outbox.list", { status: "all", limit: 60 }, token).catch(() => null)
+          : Promise.resolve(null),
+        authed && !daemon
+          ? rpcCall<AuditRow[]>("audit.list", { limit: 80 }, token).catch(() => null)
+          : Promise.resolve(null),
       ]);
-      if (statusData) setStatus(statusData);
+      // пока шли запросы, токен мог смениться/очиститься — поздний ответ не должен вернуть старые данные
+      if (tokenGeneration.current !== generation) return;
+      if (statusData) {
+        setStatus(statusData);
+        if (statusData.worker === "locked") {
+          setReminders([]);
+          setOutbox([]);
+          setAudit([]);
+        }
+      }
       if (rem) setReminders(rem);
       if (out) setOutbox(out);
       if (aud) setAudit(aud);
@@ -147,6 +176,21 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
   useEffect(() => {
     loadSnapshotRef.current = loadSnapshot;
   }, [loadSnapshot]);
+
+  // В режиме демона вызовы панели требуют ASSISTANTD_WEB_TOKEN: как только его ввели
+  // (целиком, а не по символам при наборе — debounce), подтягиваем данные. Любая смена
+  // токена (новый, короткий, очистка) стирает прежние списки, чтобы чужие данные не висели.
+  useEffect(() => {
+    tokenGeneration.current += 1;
+    if (daemonRef.current) {
+      setReminders([]);
+      setOutbox([]);
+      setAudit([]);
+    }
+    if (!webToken || webToken.length < 32) return;
+    const t = setTimeout(() => void loadSnapshotRef.current(), 400);
+    return () => clearTimeout(t);
+  }, [webToken]);
 
   const refresh = useCallback(() => {
     void loadSnapshot();
@@ -237,13 +281,13 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
     };
   }, [pushToast, refresh]);
 
-  // резервный интервал, если SSE не поднялся
+  // резервный интервал, если SSE не поднялся; в режиме демона SSE-событий от Python нет — опрос всегда
   useEffect(() => {
     const t = setInterval(() => {
-      if (!sseConnected) refresh();
+      if (!sseConnected || status?.mode === "daemon") refresh();
     }, 5000);
     return () => clearInterval(t);
-  }, [refresh, sseConnected]);
+  }, [refresh, sseConnected, status?.mode]);
 
   const requestNotifications = useCallback(async () => {
     if (typeof window === "undefined" || !("Notification" in window)) {
@@ -348,8 +392,18 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
 
             <div className="min-w-0 space-y-4">
               {tab === "reminders" && <RemindersView />}
-              {tab === "outbox" && <OutboxView />}
-              {tab === "audit" && <AuditView />}
+              {tab === "outbox" &&
+                (status?.mode === "daemon" ? (
+                  <DaemonSectionNotice title="Исходящие" methods="outbox.list, outbox.retry" />
+                ) : (
+                  <OutboxView />
+                ))}
+              {tab === "audit" &&
+                (status?.mode === "daemon" ? (
+                  <DaemonSectionNotice title="Журнал" methods="audit.list" />
+                ) : (
+                  <AuditView />
+                ))}
               {tab === "system" && <SystemView />}
               {tab === "config" && <ConfigView />}
             </div>
@@ -361,10 +415,25 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
   );
 }
 
+function DaemonSectionNotice({ title, methods }: { title: string; methods: string }) {
+  return (
+    <div className="rounded-lg border border-dashed border-ink-600 px-4 py-10 text-center">
+      <p className="text-sm text-mist-300">Раздел «{title}» в режиме демона недоступен</p>
+      <p className="mt-1 text-xs text-mist-500">
+        Python-демон пока не отдаёт {methods}; доступны reminders.*, system.status, doctor, config.reload — см.
+        docs/STAGE1-WEB-STATUS.md.
+      </p>
+    </div>
+  );
+}
+
 function Header({ tab, setTab }: { tab: TabId; setTab: (t: TabId) => void }) {
   const { status, queueSize, sseConnected, now, notificationsEnabled, requestNotifications } = usePanel();
   const tickAge = status?.scheduler.tick_age_seconds ?? null;
-  const alive = tickAge !== null && tickAge <= 5;
+  const daemon = status?.mode === "daemon";
+  const daemonHttp = daemon && status?.daemon_transport === "http";
+  const daemonReachable = daemonHttp ? Boolean(status?.rpc?.reachable) : Boolean(status?.socket.reachable);
+  const alive = daemon ? daemonReachable : tickAge !== null && tickAge <= 5;
   return (
     <header className="sticky top-0 z-30 border-b border-ink-700 bg-ink-950/85 backdrop-blur">
       <div className="mx-auto flex w-full max-w-[1500px] flex-wrap items-center gap-3 px-4 py-3 sm:px-6">
@@ -381,17 +450,19 @@ function Header({ tab, setTab }: { tab: TabId; setTab: (t: TabId) => void }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Badge tone={status?.mode === "daemon" ? "warn" : "info"} title="источник состояния">
-            {status?.mode === "daemon" ? "демон (unix socket)" : "встроенное ядро"}
+          <Badge tone={daemon ? "warn" : "info"} title="источник состояния">
+            {daemon ? (daemonHttp ? "демон (HTTP JSON-RPC)" : "демон (unix socket)") : "встроенное ядро"}
           </Badge>
           <Badge tone={status?.storage.kind === "postgres" ? "ok" : "muted"}>
-            {status?.storage.kind === "postgres" ? "postgresql" : "память"}
+            {daemon ? "sqlite демона" : status?.storage.kind === "postgres" ? "postgresql" : "память"}
           </Badge>
           <Badge tone={alive ? "ok" : "bad"}>
             <Dot tone={alive ? "ok" : "bad"} pulse={alive} />
-            tick {tickAge === null ? "—" : `${tickAge}с`}
+            {daemon ? `демон ${alive ? "ok" : "offline"}` : `tick ${tickAge === null ? "—" : `${tickAge}с`}`}
           </Badge>
-          <Badge tone={sseConnected ? "ok" : "warn"}>{sseConnected ? "SSE" : "poll"}</Badge>
+          <Badge tone={daemon ? "warn" : sseConnected ? "ok" : "warn"}>
+            {daemon ? "poll 5с" : sseConnected ? "SSE" : "poll"}
+          </Badge>
           {queueSize > 0 && <Badge tone="info">очередь: {queueSize}</Badge>}
           {!notificationsEnabled && (
             <Btn size="sm" variant="quiet" onClick={() => void requestNotifications()}>

@@ -63,6 +63,12 @@ export async function GET(request: Request): Promise<Response> {
   }
   const { sessionId } = await ensureSession();
   const engine = await getEngine();
-  const status = await engine.status();
-  return Response.json({ ...status, session_id: sessionId });
+  // В режиме демона состояние отдаётся только после проверки ASSISTANTD_WEB_TOKEN
+  // (fail-closed: до входа токена — транспортные метаданные без данных демона);
+  // встроенное хранилище TS-ядра в этом режиме пустое.
+  const status =
+    engine.mode === "daemon"
+      ? await engine.panelStatus(request.headers.get("x-assistantd-token"))
+      : await engine.status();
+  return Response.json({ ...(status as unknown as Record<string, unknown>), session_id: sessionId });
 }

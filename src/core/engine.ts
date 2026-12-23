@@ -24,6 +24,8 @@ import { DesktopChannel, TelegramChannel, type OutboxTransport } from "./transpo
 import { renewLeaseInStore } from "./lease";
 import { EXPECTED_TABLES, TEXT_LIMIT, type ChannelName } from "./types";
 import { socketAvailable, socketCall } from "./socket";
+import { daemonLockedStatus, daemonStatus, httpRpcAvailable, rpcEndpointUrl, type DaemonEndpoint } from "./daemon";
+import type { StatusSnapshot } from "@/lib/panel";
 
 export const VERSION = "0.1.0";
 
@@ -71,6 +73,15 @@ export class Engine {
   leaseStaleByMs = 0;
 
   mode: EngineMode = "embedded";
+  /** HTTP JSON-RPC Python-демона (ASSISTANTD_RPC_URL) — основной боевой транспорт. */
+  daemonTransport: "http" | "socket" | null = null;
+  /** Нормализованный URL демона (http://host:port/rpc), без credentials и query. */
+  rpcUrl: string | null = null;
+  rpcToken: string | null = null;
+  rpcReachable: boolean | null = null;
+  /** Проблема с ASSISTANTD_RPC_URL/ASSISTANTD_RPC_TOKEN (без значения env). */
+  rpcConfigError: string | null = null;
+  /** Legacy fallback: Unix-сокет демона (ASSISTANTD_SOCKET), если ASSISTANTD_RPC_URL не задан. */
   socketPath: string | null = null;
   socketReachable: boolean | null = null;
 
@@ -106,16 +117,44 @@ export class Engine {
   /* ---------------- init ---------------- */
 
   private async init(): Promise<void> {
-    this.socketPath = process.env.ASSISTANTD_SOCKET?.trim() || null;
-    if (this.socketPath) {
+    const rawRpcUrl = process.env.ASSISTANTD_RPC_URL?.trim() || null;
+    const rawRpcToken = process.env.ASSISTANTD_RPC_TOKEN?.trim() || null;
+    const errors: string[] = [];
+    if (rawRpcUrl) {
+      this.rpcUrl = rpcEndpointUrl(rawRpcUrl); // безопасное представление; исходная строка не хранится
+      if (!this.rpcUrl) {
+        errors.push(
+          "ASSISTANTD_RPC_URL должен быть http(s)-URL демона без credentials и query, например http://127.0.0.1:8787",
+        );
+      }
+      if (rawRpcToken) {
+        // Значение уходит в HTTP-заголовок: только печатный ASCII без пробелов и управляющих символов.
+        // В socket/embedded-режиме ASSISTANTD_RPC_TOKEN не используется и не проверяется.
+        if (/^[\x21-\x7e]+$/.test(rawRpcToken)) this.rpcToken = rawRpcToken;
+        else errors.push("ASSISTANTD_RPC_TOKEN содержит недопустимые символы (нужен печатный ASCII без пробелов)");
+      }
+    }
+    this.rpcConfigError = errors.length ? errors.join("; ") : null;
+    // HTTP JSON-RPC приоритетнее legacy-сокета: если задан ASSISTANTD_RPC_URL, сокет не используется.
+    this.socketPath = rawRpcUrl ? null : process.env.ASSISTANTD_SOCKET?.trim() || null;
+    if (rawRpcUrl) {
       this.mode = "daemon";
-      this.socketReachable = await socketAvailable(this.socketPath);
+      this.daemonTransport = "http";
+      this.rpcReachable = this.rpcUrl ? await httpRpcAvailable(this.rpcUrl) : false;
       // В режиме демона напоминания/outbox живут в SQLite демона. Встроенное
       // хранилище нужно только для policy/HTTP-аудита панели; PostgreSQL не трогаем.
       this.store = new MemoryStore();
       this.storageKind = "memory";
       this.storageNote =
-        "режим демона: напоминания идут через Unix-сокет; встроенное хранилище — только политика и аудит HTTP-панели";
+        "режим демона (HTTP JSON-RPC): состояние — в Python-демоне; встроенное хранилище — только policy и аудит HTTP-панели";
+    } else if (this.socketPath) {
+      this.mode = "daemon";
+      this.daemonTransport = "socket";
+      this.socketReachable = await socketAvailable(this.socketPath);
+      this.store = new MemoryStore();
+      this.storageKind = "memory";
+      this.storageNote =
+        "режим демона (legacy Unix-сокет): напоминания идут через сокет; встроенное хранилище — только политика и аудит HTTP-панели";
     } else {
       this.storageKind = isDbConfigured() ? "postgres" : "memory";
       try {
@@ -463,6 +502,7 @@ export class Engine {
     return {
       version: VERSION,
       mode: this.mode,
+      daemon_transport: this.mode === "daemon" ? this.daemonTransport : null,
       worker: this.workerId,
       lease_held: this.leaseHeld,
       started_at: formatUtc(this.startedAt),
@@ -504,8 +544,59 @@ export class Engine {
         reachable: this.socketReachable,
         env_required: Boolean(process.env.ASSISTANTD_WEB_TOKEN),
       },
+      rpc: {
+        url: this.rpcUrl,
+        reachable: this.rpcReachable,
+        token_configured: Boolean(this.rpcToken),
+        error: this.rpcConfigError,
+      },
       faults: this.fault,
     };
+  }
+
+  /** Транспорт боевого демона: HTTP JSON-RPC или legacy Unix-сокет; null — встроенное ядро. */
+  daemonEndpoint(): DaemonEndpoint | null {
+    if (this.mode !== "daemon") return null;
+    if (this.daemonTransport === "http") {
+      return {
+        transport: "http",
+        url: this.rpcUrl,
+        token: this.rpcToken,
+        socketPath: null,
+        reachable: this.rpcReachable,
+        error: this.rpcConfigError,
+      };
+    }
+    if (this.daemonTransport === "socket" && this.socketPath) {
+      return {
+        transport: "socket",
+        url: null,
+        token: null,
+        socketPath: this.socketPath,
+        reachable: this.socketReachable,
+        error: null,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Статус для GET /api/control и SSR. В режиме демона состояние отдаётся только
+   * после проверки ASSISTANTD_WEB_TOKEN (fail-closed); до этого — транспортные
+   * метаданные без данных демона (daemonLockedStatus).
+   */
+  async panelStatus(webToken: string | null): Promise<StatusSnapshot> {
+    if (this.mode !== "daemon") return this.status() as unknown as StatusSnapshot;
+    const endpoint = this.daemonEndpoint() ?? {
+      transport: "http" as const,
+      url: this.rpcUrl,
+      token: null,
+      socketPath: this.socketPath,
+      reachable: this.rpcReachable,
+      error: this.rpcConfigError,
+    };
+    if (!this.daemonEndpoint() || !this.verifyWebToken(webToken ?? "")) return daemonLockedStatus(endpoint);
+    return daemonStatus(endpoint);
   }
 
   async doctor(): Promise<Array<{ name: string; ok: boolean; detail: string }>> {
@@ -563,11 +654,20 @@ export class Engine {
     });
 
     checks.push({
-      name: "unix_socket",
-      ok: this.socketPath === null ? true : Boolean(this.socketReachable),
-      detail: this.socketPath
-        ? `${this.socketPath}: ${this.socketReachable ? "доступен" : "недоступен"}`
-        : "ASSISTANTD_SOCKET не задан — работает встроенное ядро",
+      name: this.daemonTransport === "http" ? "http_jsonrpc" : "unix_socket",
+      ok: this.daemonTransport === "http"
+        ? Boolean(this.rpcReachable) && this.rpcConfigError === null
+        : this.socketPath === null
+          ? true
+          : Boolean(this.socketReachable),
+      detail: this.rpcConfigError
+        ? this.rpcConfigError
+        : this.daemonTransport === "http"
+          ? `ASSISTANTD_RPC_URL=${this.rpcUrl}: ${this.rpcReachable ? "доступен" : "недоступен"}` +
+            (this.rpcToken ? " (токен задан)" : " (ASSISTANTD_RPC_TOKEN не задан)")
+        : this.socketPath
+          ? `${this.socketPath}: ${this.socketReachable ? "доступен" : "недоступен"}`
+          : "ASSISTANTD_RPC_URL и ASSISTANTD_SOCKET не заданы — работает встроенное ядро",
     });
 
     checks.push({

@@ -6,6 +6,8 @@ import type { AuditRow, OutboxRow, Reminder } from "@/core/types";
 export interface StatusSnapshot {
   version: string;
   mode: "embedded" | "daemon";
+  /** Явный транспорт daemon-режима (http/socket), даже если ASSISTANTD_RPC_URL некорректен. */
+  daemon_transport?: "http" | "socket" | null;
   worker: string;
   lease_held: boolean;
   started_at: string;
@@ -27,6 +29,13 @@ export interface StatusSnapshot {
     auth_window_seconds: number;
   };
   socket: { path: string | null; reachable: boolean | null; env_required: boolean };
+  /** HTTP JSON-RPC Python-демона (ASSISTANTD_RPC_URL); в embedded/сокет-режиме url = null. */
+  rpc: {
+    url: string | null;
+    reachable: boolean | null;
+    token_configured: boolean;
+    error: string | null;
+  };
   faults: { desktop: boolean; telegram: boolean };
   session_id?: string;
 }
@@ -42,11 +51,12 @@ export class PanelRpcError extends Error {
   readonly code: number;
   readonly label: string;
 
-  constructor(code: number, message: string) {
+  constructor(code: number, message: string, label?: string) {
     super(message);
     this.name = "PanelRpcError";
     this.code = code;
-    this.label = RPC_LABELS[code] ?? "ERROR";
+    // daemon-режим может прислать свою подпись (data.label): у Python коды -32002/-32003 значат иное
+    this.label = label ?? RPC_LABELS[code] ?? "ERROR";
   }
 }
 
@@ -66,14 +76,24 @@ export async function rpcCall<T>(
     credentials: "same-origin",
     body: JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }),
   });
-  type RpcEnvelope = { result?: T; error?: { code: number; message: string } };
+  type RpcEnvelope = {
+    result?: T;
+    error?: { code: number; message: string; data?: { label?: unknown } };
+  };
   let payload: RpcEnvelope | null = null;
   try {
     payload = (await res.json()) as RpcEnvelope;
   } catch {
     throw new PanelRpcError(-32603, `транспорт: ответ не JSON (HTTP ${res.status})`);
   }
-  if (payload?.error) throw new PanelRpcError(payload.error.code, payload.error.message);
+  if (payload?.error) {
+    const hint = payload.error.data?.label;
+    throw new PanelRpcError(
+      payload.error.code,
+      payload.error.message,
+      typeof hint === "string" && hint ? hint : undefined,
+    );
+  }
   if (!res.ok && payload?.result === undefined) {
     throw new PanelRpcError(-32003, `HTTP ${res.status}`);
   }

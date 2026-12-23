@@ -12,6 +12,7 @@ function fallbackStatus(note: string): StatusSnapshot {
   return {
     version: "0.1.0",
     mode: "embedded",
+    daemon_transport: null,
     worker: "—",
     lease_held: false,
     started_at: new Date().toISOString(),
@@ -39,6 +40,7 @@ function fallbackStatus(note: string): StatusSnapshot {
       auth_window_seconds: 300,
     },
     socket: { path: null, reachable: null, env_required: false },
+    rpc: { url: null, reachable: null, token_configured: false, error: null },
     faults: { desktop: false, telegram: false },
   };
 }
@@ -62,20 +64,30 @@ export default async function Page() {
 
   try {
     const engine = await getEngine();
-    const ctx = { transport: "internal", actor: "panel", actorId: "ssr", remote: false } as const;
-    const [status, reminders, outbox, audit] = await Promise.all([
-      engine.status(),
-      engine.reminders.list({ status: "all", limit: 60 }),
-      engine.store.listOutbox({ status: "all", limit: 60 }),
-      engine.audit.list({ limit: 80 }),
-    ]);
-    void ctx;
-    bootstrap = {
-      status: status as unknown as StatusSnapshot,
-      reminders,
-      outbox,
-      audit,
-    };
+    if (engine.mode === "daemon") {
+      // В режиме демона состояние — у Python-демона; SSR без web-токена получает
+      // только транспортные метаданные (fail-closed), а списки клиент запрашивает
+      // через /api/control с ASSISTANTD_WEB_TOKEN.
+      bootstrap = {
+        ...bootstrap,
+        status: (await engine.panelStatus(null)) as StatusSnapshot,
+      };
+    } else {
+      const ctx = { transport: "internal", actor: "panel", actorId: "ssr", remote: false } as const;
+      const [status, reminders, outbox, audit] = await Promise.all([
+        engine.status(),
+        engine.reminders.list({ status: "all", limit: 60 }),
+        engine.store.listOutbox({ status: "all", limit: 60 }),
+        engine.audit.list({ limit: 80 }),
+      ]);
+      void ctx;
+      bootstrap = {
+        status: status as unknown as StatusSnapshot,
+        reminders,
+        outbox,
+        audit,
+      };
+    }
   } catch (err) {
     bootstrap = {
       ...bootstrap,

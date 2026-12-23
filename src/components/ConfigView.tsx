@@ -12,9 +12,13 @@ export function ConfigView() {
   const [draft, setDraft] = useState("");
   const [draftError, setDraftError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const daemon = status?.mode === "daemon";
+  const daemonHttp = daemon && status?.daemon_transport === "http";
+  const locked = daemon && status?.worker === "locked";
+  const rpcReachable = status?.rpc?.reachable ?? null;
 
   useEffect(() => {
-    if (loaded) return;
+    if (loaded || daemon) return;
     void (async () => {
       const res = await call<{ policy: PolicyConfig; defaults: PolicyConfig; error: string | null }>(
         "config.get",
@@ -26,7 +30,7 @@ export function ConfigView() {
         setLoaded(true);
       }
     })();
-  }, [call, loaded]);
+  }, [call, daemon, loaded]);
 
   const apply = async (): Promise<void> => {
     let doc: unknown;
@@ -47,7 +51,13 @@ export function ConfigView() {
 
   const reload = async (): Promise<void> => {
     const res = await act("config:reload", "config.reload", {});
-    if (res) pushToast("перезагружено из сохранённого документа", "ok", "policy");
+    if (res) {
+      pushToast(
+        daemon ? "policy.yaml демона перезагружен" : "перезагружено из сохранённого документа",
+        "ok",
+        "policy",
+      );
+    }
   };
 
   const resetDefaults = async (): Promise<void> => {
@@ -63,12 +73,42 @@ export function ConfigView() {
   return (
     <>
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <Stat label="hash" value={<Mono>{status?.config.hash ?? "—"}</Mono>} hint="sha256(policy) первых 16" tone="info" />
-        <Stat label="состояние" value={status?.config.error ? "ошибка" : "ок"} tone={status?.config.error ? "bad" : "ok"} hint={status?.config.error ?? "last-known-good активен"} />
-        <Stat label="каналы" value={(status?.channels.enabled ?? []).join(" + ") || "нет"} hint="desktop / telegram" tone={(status?.channels.enabled.length ?? 0) > 0 ? "ok" : "warn"} />
-        <Stat label="лимит текста" value={status?.channels.effective_text_limit ?? 4096} hint="политика reminders.text_limit" />
+        <Stat label="hash" value={<Mono>{locked ? "—" : status?.config.hash || "—"}</Mono>} hint="sha256(policy) первых 16" tone="info" />
+        {locked ? (
+          <Stat label="состояние" value="закрыто" tone="warn" hint="введите ASSISTANTD_WEB_TOKEN в карточке «Режим демона»" />
+        ) : (
+          <Stat label="состояние" value={status?.config.error ? "ошибка" : "ок"} tone={status?.config.error ? "bad" : "ok"} hint={status?.config.error ?? "last-known-good активен"} />
+        )}
+        <Stat label="каналы" value={locked ? "—" : (status?.channels.enabled ?? []).join(" + ") || "нет"} hint="desktop / telegram" tone={locked ? "muted" : (status?.channels.enabled.length ?? 0) > 0 ? "ok" : "warn"} />
+        <Stat label="лимит текста" value={locked ? "—" : (status?.channels.effective_text_limit ?? 4096)} hint="политика reminders.text_limit" />
       </div>
 
+      {daemon ? (
+        <Card
+          title="policy.yaml демона"
+          subtitle="в режиме демона панель не редактирует policy: config.get/config.apply недоступны, доступен config.reload"
+          actions={
+            <Btn size="sm" variant="primary" loading={Boolean(busy["config:reload"])} onClick={() => void reload()}>
+              Перезагрузить policy.yaml
+            </Btn>
+          }
+        >
+          <div className="space-y-2 text-[13px] text-mist-300">
+            {locked && (
+              <p className="rounded-lg border border-warn-400/30 bg-warn-400/10 px-3 py-2 text-[12px] text-warn-400">
+                Состояние демона закрыто: введите ASSISTANTD_WEB_TOKEN (не короче 32 символов) в карточке «Режим демона».
+              </p>
+            )}
+            <p>
+              hash: <Mono>{status?.config.hash || "—"}</Mono>
+            </p>
+            <p className="text-mist-500">
+              Правьте policy.yaml в каталоге конфигурации Python-демона и нажимайте «Перезагрузить»: при ошибке
+              демон оставит last-known-good конфиг и пришлёт критический алерт.
+            </p>
+          </div>
+        </Card>
+      ) : (
       <Card
         title="policy (YAML-модель в JSON)"
         subtitle="валидация whole-document с extra=forbid; при ошибке остаётся предыдущий конфиг и уходит critical-алерт с дедупликацией по хэшу ошибки"
@@ -106,10 +146,11 @@ export function ConfigView() {
           </p>
         </div>
       </Card>
+      )}
 
       <Card
         title="Режим демона"
-        subtitle="если ASSISTANTD_SOCKET задан, панель проксирует вызовы в Unix-сокет боевого демона"
+        subtitle="ASSISTANTD_RPC_URL — HTTP JSON-RPC Python-демона; ASSISTANTD_SOCKET — legacy fallback через Unix-сокет"
       >
         <div className="space-y-3">
           <Field
@@ -126,28 +167,49 @@ export function ConfigView() {
             />
           </Field>
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={status?.mode === "daemon" ? "warn" : "info"}>
-              режим: {status?.mode === "daemon" ? "демон" : "встроенное ядро"}
+            <Badge tone={daemon ? "warn" : "info"}>
+              режим: {daemon ? (daemonHttp ? "демон (HTTP JSON-RPC)" : "демон (unix socket)") : "встроенное ядро"}
             </Badge>
-            <Badge tone={status?.socket.reachable ? "ok" : status?.mode === "daemon" ? "bad" : "muted"}>
-              сокет: {status?.socket.reachable === null ? "не проверялся" : status?.socket.reachable ? "доступен" : "недоступен"}
-            </Badge>
-            <Mono className="text-mist-500">{status?.socket.path ?? "—"}</Mono>
+            {daemonHttp ? (
+              <Badge tone={rpcReachable ? "ok" : "bad"}>
+                HTTP JSON-RPC:{" "}
+                {rpcReachable === null ? "не проверялся" : rpcReachable ? "доступен" : "недоступен"}
+              </Badge>
+            ) : (
+              <Badge tone={status?.socket.reachable ? "ok" : daemon ? "bad" : "muted"}>
+                сокет:{" "}
+                {status?.socket.reachable === null
+                  ? "не проверялся"
+                  : status?.socket.reachable
+                    ? "доступен"
+                    : "недоступен"}
+              </Badge>
+            )}
+            <Mono className="text-mist-500">{daemonHttp ? (status?.rpc?.url ?? "—") : (status?.socket.path ?? "—")}</Mono>
           </div>
+          {status?.rpc?.error && <p className="text-[12px] text-warn-400">{status.rpc.error}</p>}
         </div>
       </Card>
 
       <Card title="Сессия и буфер уведомлений" subtitle="cookie assistant-preview валидируется как UUID (фикс P1-12)">
         {!policy ? (
-          <EmptyState title="Загрузка конфигурации…" />
+          daemon ? (
+            <EmptyState
+              title="Редактор policy в режиме демона недоступен"
+              hint="Python-демон отдаёт только config.reload; policy демона лежит в его policy.yaml и применяется перезагрузкой"
+            />
+          ) : (
+            <EmptyState title="Загрузка конфигурации…" />
+          )
         ) : (
           <div className="space-y-2 text-[13px] text-mist-300">
             <p>
               id сессии: <Mono>{status?.session_id ?? "—"}</Mono>
             </p>
             <p className="text-mist-500">
-              Режим боевого демона не хранит состояние в PostgreSQL панели: данные берутся из сокета. В стенде
-              состояние одно на процесс — как у демона, единственный писатель выбирается по lease.
+              {daemonHttp
+                ? "Данные берутся из HTTP JSON-RPC Python-демона (POST /rpc, bearer-токен сервера ASSISTANTD_RPC_TOKEN); PostgreSQL панели не используется."
+                : "Режим боевого демона не хранит состояние в PostgreSQL панели: данные берутся из сокета. В стенде состояние одно на процесс — как у демона, единственный писатель выбирается по lease."}
             </p>
           </div>
         )}

@@ -1,6 +1,6 @@
 # Статус по NEXT_STEPS.md — веб-стенд Этапа 1
 
-Документ отвечает на `NEXT_STEPS.md` в части, которую можно закрыть в Next.js-срезе, и фиксирует, что остаётся за Python-ядром. Встроенное эталонное ядро на TypeScript (`src/core/`) повторяет контракты Этапа 1 и служит исполняемым стендом; боевой демон по-прежнему Python (`src/assistantd/`).
+Документ отвечает на `NEXT_STEPS.md` в части, которую можно закрыть в Next.js-срезе, и фиксирует, что остаётся за Python-ядром. Встроенное эталонное ядро на TypeScript (`src/core/`) повторяет контракты Этапа 1 и оставлено только для demo-режима и локального `system.selftest`; боевой режим панели — HTTP JSON-RPC Python-демона (`POST /rpc`), legacy Unix-сокет — fallback. Боевой демон по-прежнему Python (`src/assistantd/`).
 
 Источник истины по контрактам: `docs/superpowers/specs/2026-12-19-local-assistant-design.md` и `docs/superpowers/plans/2026-12-19-local-assistant-stage1.md`.
 
@@ -25,7 +25,7 @@
 | 10 | Несогласованность валидации | закрыто: `due_at >= now` для обоих полей, `in: "0s"` разрешён, прошедший `at` отклоняется; лимит текста — из policy (default 4096) |
 | 11 | Журнал растёт без ограничения | закрыто: `Housekeeping.runOnce()` по `retention` (events 30д, runs 90д, audit 180д, outbox sent 7д, processed 7д), автозапуск по циклу ядра + кнопка в панели |
 | 12 | Панель — только локальный клиент | закрыто для веб-стенда: HTTP API `/api/rpc` по умолчанию выключен; включается policy; bearer-токен `timingSafeEqual`, CIDR по реальному peer IP от `server.mjs` (`X-Forwarded-For` игнорируется), 401/403/429/413, аудит с редакцией; панель `/`, `/api/control`, `/api/events` — только loopback (opt-in `ASSISTANTD_ALLOW_REMOTE_PANEL=1`); `system.api_token` только из loopback; `ASSISTANTD_WEB_TOKEN` fail-closed; cookie валидируется как UUID |
-| 13 | Тестов нет | закрыто для стенда: `npm test` (Vitest, 56 тестов) — 22 selftest-кейса отдельными тестами, HTTP API `/api/rpc` (401/403/429/413, подделка XFF), валидация policy с вложенным `extra=forbid`, редакция секретов, snooze-outbox; браузерных тестов UI нет |
+| 13 | Тестов нет | закрыто для стенда: `npm test` (Vitest, 92 теста) — 22 selftest-кейса отдельными тестами, HTTP API `/api/rpc` (401/403/429/413, подделка XFF), валидация policy с вложенным `extra=forbid`, редакция секретов, snooze-outbox, режим демона (адаптация `reminders.*`/`system.status`/`doctor`/`config.reload`, коды HTTP, таймаут, legacy-сокет), GET `/api/control` и SSR (fail-closed токен); браузерных тестов UI нет |
 
 ## Что исправлено при интеграции zip1
 
@@ -39,13 +39,21 @@
 - Selftest: исправлены незавершённые `assertRejects`, ожидания backoff (5с/10с), `ScriptedTransport`, проверка пакетного ответа на вложенный массив, реальная проверка lease через `renewLeaseInStore`; добавлены проверки snooze-outbox, длинной редакции и watchdog.
 - Добавлены `package-lock.json`, `server.mjs`, `.env.example` (больше не игнорируется), обновлён `RUNNING.md`.
 
+## Интеграция с Python-демоном (часть 2 #8)
+
+- Режим демона включается `ASSISTANTD_RPC_URL` (+ `ASSISTANTD_RPC_TOKEN` — bearer-токен HTTP API демона из `network.http.token_file`); панель обращается к `POST <URL>/rpc`. URL нормализуется при загрузке (`.../rpc`, без credentials и query); исходная строка env никуда не отдаётся, некорректный URL/токен даёт понятную ошибку без значения. `ASSISTANTD_SOCKET` — legacy fallback, используется только без `ASSISTANTD_RPC_URL`; если задан только сокет, протокол и адаптация те же.
+- `src/core/daemon.ts`: HTTP-клиент (`httpRpcCall`), проба доступности OPTIONS без траты попыток аутентификации, отображение HTTP-статусов в коды стенда (401/403 → `-32002`, 413 → `-32600`, 429/5xx/сеть → `-32003`), таймаут, запрет редиректов (токен не уходит на чужой адрес), сообщения об ошибках без цитирования токена/тела ответа, адаптация параметров (строгие `id`/`minutes`, `after` → `in` и для snooze, `status`, отказ `at` в прошлом) и результатов. Ошибки Python `-32002`/`-32003` сохраняют код и получают подпись `INVALID_STATE`/`CONFIG_ERROR`. `system.selftest` остаётся локальной проверкой TS-ядра (22/22).
+- `GET /api/control` и SSR-загрузка страницы в daemon-режиме отдают состояние демона (адаптированный `system.status`) только после проверки `ASSISTANTD_WEB_TOKEN` (fail-closed); без валидного токена — только транспортные метаданные (`worker: "locked"`, без counts/hash). Клиент шлёт `x-assistantd-token` и получает списки/состояние после ввода токена (ввод с debounce). В daemon-режиме панель опрашивает состояние каждые 5 с (SSE-событий от Python-демона нет), `doctor` вызывается один раз на открытие/смену токена, а заведомо неподдерживаемые `outbox.list`/`audit.list` не шлются — разделы «Исходящие»/«Журнал» показывают явное уведомление; редактор policy в daemon-режиме заменён карточкой с `config.reload`.
+- В снимке статуса есть явный `daemon_transport` (`http`/`socket`), поэтому некорректный `ASSISTANTD_RPC_URL` показывается как HTTP-режим с текстом `rpc.error`, а не маскируется под unix-сокет. Панель различает транспорт в бейджах: «демон (HTTP JSON-RPC)» / «демон (unix socket)» / «встроенное ядро».
+
 ## Проверено
 
-- `npm test` (Vitest): 56 тестов в `tests/web/` — 22 selftest-кейса, `/api/rpc`, policy, редакция секретов, snooze-outbox; без PostgreSQL и сети.
+- `npm test` (Vitest): 92 теста в `tests/web/` — 22 selftest-кейса, `/api/rpc`, policy, редакция секретов, snooze-outbox, режим демона (локальный фейковый HTTP-сервер на `127.0.0.1` и Unix-сокет во временном каталоге), GET `/api/control` и SSR; без PostgreSQL и внешней сети.
 
 - `npm install` (сгенерирован `package-lock.json`) + `npx next typegen` + `npm run typecheck` + `npm run lint` + `npm run build` — успешно.
 - `system.selftest` через запущенный `server.mjs` — 22/22 passed.
 - curl: `/api/rpc` выключен → 503; с включённой policy: валидный токен → 200, без токена → 401, подделка `X-Forwarded-For`/`x-assistantd-peer-ip` → 403, 10 неверных токенов → 401×10, затем 429; режим демона без `ASSISTANTD_WEB_TOKEN` → 401.
+- Интеграция с настоящим Python-демоном (`python -m assistantd run` с `network.http.enabled: true`, собранный Next `server.mjs` с `ASSISTANTD_RPC_URL`/`ASSISTANTD_RPC_TOKEN`/`ASSISTANTD_WEB_TOKEN`): `GET /api/control` → `mode: daemon`, реальные counts/version/config_hash демона и `rpc: {url, reachable: true, token_configured: true}`; POST без `x-assistantd-token` → 401; `reminders.add` → адаптированный Reminder (`dueAt`, `createdBy`), `reminders.list` с `status: all`, `limit`, `search` → отфильтрованный список, `reminders.snooze` → `snoozeCount: 1`, `reminders.done` → запись в `status: done`, `system.status` → снимок панели, `doctor` → массив проверок (config ok), `config.reload` → `{reloaded, hash}`, `system.selftest` → 22/22, `outbox.list` → `-32601`.
 
 ## Что остаётся за Python-ядром
 
@@ -53,5 +61,5 @@
 2. `policy.yaml` + pydantic-валидация + reload с last-known-good (в стенде — JSON-документ и та же семантика отказа, переносится напрямую).
 3. Telegram-канал: в стенде только исходящий `sendMessage`/`getMe`; входящий polling, allowlist-команды и callback-кнопки не реализованы.
 4. Мониторинг, правила, jobs (Этапы 2–4) и LLM-слой (Этап 5).
-5. Убрать дублирующее TS-ядро стенда, когда панель станет клиентом HTTP JSON-RPC Python-демона; в режиме демона сейчас проксируются только напоминания/outbox, а policy/аудит HTTP-панели остаются в памяти Next-процесса.
+5. Дублирующее TS-ядро оставлено только для demo-режима (встроенное ядро) и локального `system.selftest`. В режиме демона панель работает через HTTP JSON-RPC Python-демона: `reminders.add|list|done|snooze|cancel`, `system.status`, `doctor`, `config.reload` (параметры и ответы адаптируются в `src/core/daemon.ts`); legacy Unix-сокет (`ASSISTANTD_SOCKET`) — fallback, если `ASSISTANTD_RPC_URL` не задан. Разделы панели «Исходящие», «Журнал», редактор policy, сценарии и `system.api_token` в daemon-режиме недоступны: для полного паритета Python-демону нужны методы `outbox.list`, `outbox.retry`, `audit.list`, `config.get`, `config.apply`, `system.methods`, `system.paths`, `system.probe`, `system.fault`, `system.simulate`, `system.alert`, `system.shutdown`, `system.api_token`, `housekeeping.run`, `events.list`, а также `created_at`/`notified_at`/`generation` в ответах `reminders.*`, лимит/поиск в `reminders.list` и проверка `at` в прошлом на стороне демона (сейчас её делает адаптер панели, полагаясь на синхронные часы панели и демона — одна машина) (Python-код в #8 не менялся).
 6. Тесты: Vitest-набор (`npm test`) есть; браузерных тестов UI нет.

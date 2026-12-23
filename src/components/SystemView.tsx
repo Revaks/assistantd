@@ -29,20 +29,26 @@ interface SelftestResult {
 }
 
 export function SystemView() {
-  const { status, act, busy, call, pushToast } = usePanel();
+  const { status, act, busy, call, pushToast, webToken } = usePanel();
   const [doctor, setDoctor] = useState<DoctorCheck[] | null>(null);
   const [selftest, setSelftest] = useState<SelftestResult | null>(null);
   const [apiToken, setApiToken] = useState<string | null>(null);
   const [probePath, setProbePath] = useState(process.env.NEXT_PUBLIC_ASSISTANTD_SOCKET ?? "");
   const [probeResult, setProbeResult] = useState<string | null>(null);
+  const daemon = status?.mode === "daemon";
+  const daemonHttp = daemon && status?.daemon_transport === "http";
+  const daemonReachable = daemonHttp ? Boolean(status?.rpc?.reachable) : Boolean(status?.socket.reachable);
 
+  // doctor — один раз при открытии/смене режима или токена, а не на каждый 5-секундный опрос статуса
+  // (у Python-демона doctor с включённым Telegram делает сетевой getMe).
+  const mode = status?.mode ?? null;
   useEffect(() => {
-    if (!status) return;
+    if (!mode) return;
     void (async () => {
       const checks = await call<DoctorCheck[]>("doctor").catch(() => null);
       if (checks) setDoctor(checks);
     })();
-  }, [call, status]);
+  }, [call, mode, webToken]);
 
   const runSelftest = async (): Promise<void> => {
     const res = await call<SelftestResult>("system.selftest").catch((err) => {
@@ -84,18 +90,44 @@ export function SystemView() {
   };
 
   const uptime = status ? formatDuration(status.uptime_seconds * 1000) : "—";
-  const alive = status?.scheduler.tick_age_seconds !== undefined && (status?.scheduler.tick_age_seconds ?? 99) <= 5;
+  const alive = daemon
+    ? daemonReachable
+    : status?.scheduler.tick_age_seconds !== undefined && (status?.scheduler.tick_age_seconds ?? 99) <= 5;
 
   return (
     <>
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Stat label="аптайм" value={uptime} hint={status?.started_at.slice(0, 19) ?? ""} tone="info" />
-        <Stat label="тики ядра" value={status?.scheduler.ticks ?? 0} hint={`последний ${status?.scheduler.tick_age_seconds ?? "—"} с назад`} tone={alive ? "ok" : "bad"} />
-        <Stat label="worker / lease" value={<Mono>{status?.worker ?? "—"}</Mono>} hint={status?.lease_held ? "lease у этого процесса" : "lease занят другим процессом"} tone={status?.lease_held ? "ok" : "warn"} />
+        {daemon ? (
+          <Stat
+            label="демон"
+            value={daemonHttp ? "HTTP JSON-RPC" : "unix socket"}
+            hint={daemonHttp ? (status?.rpc?.url ?? status?.rpc?.error ?? "—") : (status?.socket.path ?? "")}
+            tone={alive ? "ok" : "bad"}
+          />
+        ) : (
+          <Stat label="тики ядра" value={status?.scheduler.ticks ?? 0} hint={`последний ${status?.scheduler.tick_age_seconds ?? "—"} с назад`} tone={alive ? "ok" : "bad"} />
+        )}
+        <Stat
+          label="worker / lease"
+          value={<Mono>{status?.worker ?? "—"}</Mono>}
+          hint={
+            daemon
+              ? "состоянием владеет Python-демон"
+              : status?.lease_held
+                ? "lease у этого процесса"
+                : "lease занят другим процессом"
+          }
+          tone={daemon ? "ok" : status?.lease_held ? "ok" : "warn"}
+        />
         <Stat
           label="хранилище"
           value={status?.storage.kind ?? "—"}
-          hint={`схема v${status?.storage.schema_version ?? 0}, таблиц ${status?.storage.tables ?? 0}/${status?.storage.expected_tables ?? 12}`}
+          hint={
+            daemon
+              ? "состояние Python-демона (SQLite)"
+              : `схема v${status?.storage.schema_version ?? 0}, таблиц ${status?.storage.tables ?? 0}/${status?.storage.expected_tables ?? 12}`
+          }
           tone={status?.storage.kind === "postgres" ? "ok" : "muted"}
         />
       </div>
@@ -117,7 +149,7 @@ export function SystemView() {
               void (async () => {
                 const checks = await call<DoctorCheck[]>("doctor").catch(() => null);
                 if (checks) setDoctor(checks);
-                void act("doctor", "audit.list", { limit: 1 });
+                if (!daemon) void act("doctor", "audit.list", { limit: 1 });
               })()
             }
           >
@@ -148,7 +180,7 @@ export function SystemView() {
         title="Самопроверка ядра"
         subtitle="тесты timeutil / напоминаний / outbox / JSON-RPC / аудита / policy — прямо в панели (фикс P1-13)"
         actions={
-          <Btn size="sm" variant="primary" loading={Boolean(busy["selftest"])} onClick={() => void act("selftest", "audit.list", { limit: 1 }).then(runSelftest)}>
+          <Btn size="sm" variant="primary" loading={Boolean(busy["selftest"])} onClick={() => void (daemon ? runSelftest() : act("selftest", "audit.list", { limit: 1 }).then(runSelftest))}>
             Прогнать
           </Btn>
         }
@@ -186,6 +218,7 @@ export function SystemView() {
         )}
       </Card>
 
+      {!daemon && (
       <Card title="Сценарии" subtitle="проверка misfire, clock jump и алертов без ожидания реального времени">
         <div className="flex flex-wrap gap-2">
           <Btn size="sm" loading={Boolean(busy["sim:missed"])} onClick={() => void act("sim:missed", "system.simulate", { kind: "missed_reminders", count: 2 })}>
@@ -206,7 +239,35 @@ export function SystemView() {
           Остановка выполняется в правильном порядке: тик-цикл → ожидание текущей итерации → аудит → закрытие хранилища (фикс P0-2).
         </p>
       </Card>
+      )}
 
+      {daemonHttp ? (
+        <Card title="Сетевой HTTP JSON-RPC (§10.5)" subtitle="в режиме демона сетевой API даёт сам Python-демон">
+          <div className="space-y-2 text-[13px] text-mist-300">
+            <p>
+              Панель проксирует вызовы в Python-демон: <Mono>{status?.rpc?.url ?? "—"}</Mono> (
+              {status?.rpc?.reachable ? "доступен" : "недоступен"}).
+            </p>
+            {status?.rpc?.error && <p className="text-[12px] text-warn-400">{status.rpc.error}</p>}
+            <p className="text-mist-500">
+              Bearer-токен демона задаётся на сервере панели переменной ASSISTANTD_RPC_TOKEN и в браузер не попадает;
+              allowlist CIDR, лимит неудачных попыток и аудит — на стороне демона (network.http в его policy.yaml).
+            </p>
+          </div>
+        </Card>
+      ) : daemon ? (
+        <Card title="Режим демона (legacy Unix-сокет)" subtitle="ASSISTANTD_SOCKET: панель проксирует вызовы в сокет Python-демона">
+          <div className="space-y-2 text-[13px] text-mist-300">
+            <p>
+              Сокет: <Mono>{status?.socket.path ?? "—"}</Mono> ({status?.socket.reachable ? "доступен" : "недоступен"}).
+            </p>
+            <p className="text-mist-500">
+              Это fallback: основной транспорт — HTTP JSON-RPC (ASSISTANTD_RPC_URL). Проксируются reminders.*,
+              system.status, doctor и config.reload; остальные методы стенда отвечают -32601.
+            </p>
+          </div>
+        </Card>
+      ) : (
       <Card title="Сетевой HTTP JSON-RPC (§10.5)" subtitle="bearer-токен, allowlist CIDR, лимит неудачных попыток, аудит вызовов">
         <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -258,8 +319,8 @@ export function SystemView() {
           )}
         </div>
       </Card>
-
-      <PathsCard />
+      )}
+      {!daemon && <PathsCard />}
     </>
   );
 }
