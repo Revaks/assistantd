@@ -25,7 +25,10 @@ npx next typegen
 npx tsc --noEmit
 npm run lint
 npm run build
+npm test        # Vitest: 22 selftest-кейса, HTTP API /api/rpc, policy, редакция секретов, snooze-outbox
 ```
+
+`npm test` не требует PostgreSQL и сети: ядро стенда поднимается на `MemoryStore`, HTTP-маршрут вызывается напрямую как функция.
 
 ## Режимы
 

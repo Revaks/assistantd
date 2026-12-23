@@ -877,6 +877,12 @@ export function getEngine(): Promise<Engine> {
   return Engine.instance();
 }
 
+/** Test seam: forget the singleton, so the next `getEngine()` builds a fresh engine (memory store). */
+export function resetEngineForTests(): void {
+  g.__assistantdEngine = undefined;
+  g.__assistantdEnginePromise = undefined;
+}
+
 export function redactForLog(value: unknown): unknown {
   return redactArgs(value);
 }

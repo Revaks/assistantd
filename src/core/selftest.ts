@@ -127,33 +127,22 @@ const INPROC: RpcContext = { transport: "inproc", actor: "selftest", actorId: nu
  * Встроенная проверка ядра (фикс P1-13): прогоняется прямо в панели, без
  * внешнего тест-раннера. Каждый кейс — изолированный harness на фиксированных часах.
  */
-export async function runSelftests(): Promise<SelftestResult> {
-  const started = new Date();
-  const cases: SelftestCase[] = [];
+export interface SelftestCaseDef {
+  group: string;
+  name: string;
+  run: () => string | void | Promise<string | void>;
+}
 
-  const run = async (
-    group: string,
-    name: string,
-    fn: () => string | void | Promise<string | void>,
-  ) => {
-    const t0 = Date.now();
-    try {
-      const detail = await fn();
-      cases.push({ group, name, ok: true, detail: detail ?? "ok", ms: Date.now() - t0 });
-    } catch (err) {
-      cases.push({
-        group,
-        name,
-        ok: false,
-        detail: err instanceof Error ? err.message : String(err),
-        ms: Date.now() - t0,
-      });
-    }
-  };
+/** The 22 cases of the built-in check, one entry each: the panel runs them and `npm test` runs them as tests. */
+export const SELFTEST_CASES: SelftestCaseDef[] = [];
+
+function define(group: string, name: string, fn: SelftestCaseDef["run"]): void {
+  SELFTEST_CASES.push({ group, name, run: fn });
+}
 
   /* ---------- timeutil ---------- */
 
-  await run("timeutil", "durations: 0s и корректные единицы", () => {
+  define("timeutil", "durations: 0s и корректные единицы", () => {
     assertEqual(parseDuration("0s"), 0, "0s");
     assertEqual(parseDuration("45m"), 45 * 60_000, "45m");
     assertEqual(parseDuration("2h"), 2 * 3_600_000, "2h");
@@ -161,7 +150,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "s|m|h|d приняты";
   });
 
-  await run("timeutil", "durations: мусор отклоняется", () => {
+  define("timeutil", "durations: мусор отклоняется", () => {
     for (const bad of ["30", "1.5h", "-5m", "5x", "", "1w"]) {
       let threw = false;
       try {
@@ -174,13 +163,13 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "6 вариантов отклонены";
   });
 
-  await run("timeutil", "ISO 8601 offset и миллисекунды", () => {
+  define("timeutil", "ISO 8601 offset и миллисекунды", () => {
     const parsed = parseUtc("2026-12-19T12:00:00.123+03:00");
     assertEqual(formatUtc(parsed), "2026-12-19T09:00:00.123Z", "roundtrip");
     return "2026-12-19T09:00:00.123Z";
   });
 
-  await run("timeutil", "ровно одно из at/in (P1-10: единое правило)", async () => {
+  define("timeutil", "ровно одно из at/in (P1-10: единое правило)", async () => {
     const now = new Date(Date.UTC(2026, 11, 19, 9, 0, 0));
     assertEqual(parseReminderDue({ in: "30m", now }).getTime(), now.getTime() + 30 * 60_000, "in=30m");
     await assertRejects(
@@ -199,7 +188,7 @@ export async function runSelftests(): Promise<SelftestResult> {
 
   /* ---------- напоминания ---------- */
 
-  await run("reminders", "валидация текста: пустой и лимит 4096", async () => {
+  define("reminders", "валидация текста: пустой и лимит 4096", async () => {
     const h = makeHarness();
     await h.store.migrate();
     await assertRejects(
@@ -217,7 +206,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "лимит из policy = 4096";
   });
 
-  await run("reminders", "reconcile помечает misfire и «Пропущено»", async () => {
+  define("reminders", "reconcile помечает misfire и «Пропущено»", async () => {
     const h = makeHarness();
     await h.store.migrate();
     const row = await h.reminders.add({ text: "выключить плиту", in: "10s", actor: "selftest" });
@@ -234,7 +223,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return `просрочка ${formatUtc(new Date(row.dueAt))} → warning`;
   });
 
-  await run("reminders", "snooze: pending, счётчик, generation+1, сброс misfire", async () => {
+  define("reminders", "snooze: pending, счётчик, generation+1, сброс misfire", async () => {
     const h = makeHarness();
     await h.store.migrate();
     const row = await h.reminders.add({ text: "созвон", in: "0s", actor: "selftest" });
@@ -251,7 +240,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "generation=1 после snooze, старый outbox очищен";
   });
 
-  await run("reminders", "done/cancel:Transition и статусы", async () => {
+  define("reminders", "done/cancel:Transition и статусы", async () => {
     const h = makeHarness();
     await h.store.migrate();
     const row = await h.reminders.add({ text: "чай", in: "5m", actor: "selftest" });
@@ -275,7 +264,7 @@ export async function runSelftests(): Promise<SelftestResult> {
 
   /* ---------- outbox ---------- */
 
-  await run("outbox", "дедупликация по (reminder, generation, channel)", async () => {
+  define("outbox", "дедупликация по (reminder, generation, channel)", async () => {
     const h = makeHarness();
     await h.store.migrate();
     h.policy.telegram.enabled = true;
@@ -291,7 +280,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "2 строки (desktop+telegram), дублей нет";
   });
 
-  await run("outbox", "backoff 5s→1ч и максимум 10 попыток", async () => {
+  define("outbox", "backoff 5s→1ч и максимум 10 попыток", async () => {
     const h = makeHarness();
     await h.store.migrate();
     h.policy.telegram.enabled = false;
@@ -321,7 +310,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return `backoff: ${delays.slice(0, 4).map((d) => `${d / 1000}s`).join(", ")} → dead`;
   });
 
-  await run("outbox", "429 retry_after соблюдается", async () => {
+  define("outbox", "429 retry_after соблюдается", async () => {
     const h = makeHarness();
     await h.store.migrate();
     h.policy.telegram.enabled = false;
@@ -338,7 +327,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "учтён parameters.retry_after";
   });
 
-  await run("outbox", "permanent-ошибка → dead без ретраев", async () => {
+  define("outbox", "permanent-ошибка → dead без ретраев", async () => {
     const h = makeHarness();
     await h.store.migrate();
     h.policy.telegram.enabled = false;
@@ -352,7 +341,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "403 → dead сразу";
   });
 
-  await run("outbox", "dead-строки не удаляются housekeeping", async () => {
+  define("outbox", "dead-строки не удаляются housekeeping", async () => {
     const h = makeHarness();
     await h.store.migrate();
     const nowIso = formatUtc(h.clock.now());
@@ -395,7 +384,7 @@ export async function runSelftests(): Promise<SelftestResult> {
 
   /* ---------- JSON-RPC ---------- */
 
-  await run("rpc", "коды ошибок: -32700/-32600/-32601/-32602", async () => {
+  define("rpc", "коды ошибок: -32700/-32600/-32601/-32602", async () => {
     const h = makeHarness();
     await h.store.migrate();
     const d = new RpcDispatcher();
@@ -411,7 +400,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "-32700, -32600, -32601, -32602 разведены";
   });
 
-  await run("rpc", "уведомление (без id) не получает ответа", async () => {
+  define("rpc", "уведомление (без id) не получает ответа", async () => {
     const d = new RpcDispatcher();
     d.register("system.ping", () => "pong");
     const res = await d.handleRaw(JSON.stringify({ jsonrpc: "2.0", method: "system.ping" }), INPROC);
@@ -419,7 +408,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "null для notification";
   });
 
-  await run("rpc", "пакетные вызовы и отказ на вложенные массивы", async () => {
+  define("rpc", "пакетные вызовы и отказ на вложенные массивы", async () => {
     const d = new RpcDispatcher();
     d.register("system.ping", () => "pong");
     const batch = await d.handleRaw(
@@ -443,7 +432,7 @@ export async function runSelftests(): Promise<SelftestResult> {
 
   /* ---------- аудит и секреты ---------- */
 
-  await run("audit", "редактирование секретов в args и detail", async () => {
+  define("audit", "редактирование секретов в args и detail", async () => {
     const h = makeHarness();
     await h.store.migrate();
     const token = "123456789:AA-secret-token-value-abcdefghij";
@@ -468,7 +457,7 @@ export async function runSelftests(): Promise<SelftestResult> {
 
   /* ---------- policy ---------- */
 
-  await run("policy", "extra=forbid и связанные проверки", () => {
+  define("policy", "extra=forbid и связанные проверки", () => {
     const unknown = validatePolicy({ desktop: { enabled: true, bogus: 1 } });
     assert(unknown.errors.some((e) => e.includes("bogus")), "неизвестное поле отклонено");
     const tg = validatePolicy({ telegram: { enabled: true, allowed_user_ids: [] } });
@@ -487,7 +476,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "4 негативных кейса + позитивный + watchdog";
   });
 
-  await run("policy", "CIDR-матчинг для HTTP API", () => {
+  define("policy", "CIDR-матчинг для HTTP API", () => {
     assert(ipInCidr("100.64.1.2", "100.64.0.0/10"), "tailnet");
     assert(!ipInCidr("8.8.8.8", "100.64.0.0/10"), "публичный адрес вне tailnet");
     assert(ipInCidr("127.0.0.1", "127.0.0.1/32"), "loopback");
@@ -499,7 +488,7 @@ export async function runSelftests(): Promise<SelftestResult> {
 
   /* ---------- схема ---------- */
 
-  await run("store", "полная схема §6.2 доступна", async () => {
+  define("store", "полная схема §6.2 доступна", async () => {
     const h = makeHarness();
     await h.store.migrate();
     const tables = await h.store.listTables();
@@ -509,7 +498,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return `${tables.length} таблиц, v2`;
   });
 
-  await run("store", "lease гарантирует одного писателя", async () => {
+  define("store", "lease гарантирует одного писателя", async () => {
     const h = makeHarness();
     await h.store.migrate();
     const t0 = h.clock.now().getTime();
@@ -526,7 +515,7 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "один писатель, TTL 15с";
   });
 
-  await run("rpc", "reminders.list фильтры и лимит", async () => {
+  define("rpc", "reminders.list фильтры и лимит", async () => {
     const h = makeHarness();
     await h.store.migrate();
     for (const text of ["альфа", "бета", "гамма"]) await h.reminders.add({ text, in: "1h", actor: "user" });
@@ -544,6 +533,24 @@ export async function runSelftests(): Promise<SelftestResult> {
     return "фильтр по статусу, поиск, сортировка";
   });
 
+export async function runSelftests(): Promise<SelftestResult> {
+  const started = new Date();
+  const cases: SelftestCase[] = [];
+  for (const def of SELFTEST_CASES) {
+    const t0 = Date.now();
+    try {
+      const detail = await def.run();
+      cases.push({ group: def.group, name: def.name, ok: true, detail: detail ?? "ok", ms: Date.now() - t0 });
+    } catch (err) {
+      cases.push({
+        group: def.group,
+        name: def.name,
+        ok: false,
+        detail: err instanceof Error ? err.message : String(err),
+        ms: Date.now() - t0,
+      });
+    }
+  }
   const durationMs = Date.now() - started.getTime();
   const passed = cases.filter((c) => c.ok).length;
   return {
