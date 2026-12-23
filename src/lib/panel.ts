@@ -27,6 +27,8 @@ export interface StatusSnapshot {
     auth_window_seconds: number;
   };
   socket: { path: string | null; reachable: boolean | null; env_required: boolean };
+  /** HTTP JSON-RPC Python-демона (ASSISTANTD_RPC_URL); в embedded/сокет-режиме url = null. */
+  rpc: { url: string | null; reachable: boolean | null; token_configured: boolean };
   faults: { desktop: boolean; telegram: boolean };
   session_id?: string;
 }

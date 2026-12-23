@@ -1,7 +1,7 @@
 import { RPC_CODES, RpcError, toRpcError, type JsonRpcResponse, type RpcContext } from "@/lib/rpc";
 import { formatUtc } from "@/lib/timeutil";
 import { getEngine } from "@/core/engine";
-import { socketCall } from "@/core/socket";
+import { daemonCall } from "@/core/daemon";
 
 export const MAX_BODY_BYTES = 64 * 1024;
 
@@ -12,8 +12,9 @@ export interface DispatchResult {
 }
 
 /**
- * Единая точка вызова: боевой демон (Unix-сокет) либо встроенное ядро стенда.
- * Панель и HTTP API идут через неё, чтобы не дублировать логику.
+ * Единая точка вызова: боевой Python-демон (HTTP JSON-RPC, fallback — Unix-сокет)
+ * либо встроенное ядро стенда. Панель и HTTP API идут через неё, чтобы не
+ * дублировать логику.
  */
 export async function dispatchRpc(
   raw: string,
@@ -38,8 +39,15 @@ export async function dispatchRpc(
   const list = Array.isArray(parsed) ? parsed : [parsed];
 
   if (engine.mode === "daemon") {
-    if (!engine.socketPath) {
-      return { status: 200, body: errorBody(list, new RpcError(RPC_CODES.UNAVAILABLE, "ASSISTANTD_SOCKET не задан")) };
+    const endpoint = engine.daemonEndpoint();
+    if (!endpoint) {
+      return {
+        status: 200,
+        body: errorBody(
+          list,
+          new RpcError(RPC_CODES.UNAVAILABLE, "режим демона без транспорта: задайте ASSISTANTD_RPC_URL или ASSISTANTD_SOCKET"),
+        ),
+      };
     }
     // Панель (/api/control) обязана предъявить ASSISTANTD_WEB_TOKEN; fail-closed:
     // если секрет не настроен, verifyWebToken возвращает false и доступ отклоняется.
@@ -65,7 +73,22 @@ export async function dispatchRpc(
         continue;
       }
       try {
-        const result = await socketCall(engine.socketPath, {
+        if (req.method === "system.selftest") {
+          // Самопроверка TS-ядра панели не трогает состояние демона и остаётся локальной.
+          const single = await engine.handleRaw(
+            JSON.stringify({ jsonrpc: "2.0", id: req.id ?? null, method: req.method, params: req.params ?? {} }),
+            ctx,
+          );
+          if (single && !Array.isArray(single)) responses.push(single);
+          else
+            responses.push({
+              jsonrpc: "2.0",
+              id: req.id ?? null,
+              error: { code: RPC_CODES.INTERNAL_ERROR, message: "некорректный ответ самопроверки" },
+            });
+          continue;
+        }
+        const result = await daemonCall(endpoint, {
           jsonrpc: "2.0",
           id: req.id ?? formatUtc(new Date()),
           method: req.method,

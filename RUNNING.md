@@ -1,6 +1,6 @@
 # Запуск веб-стенда Этапа 1
 
-`assistantd` — локальный автономный ассистент. Python-демон живёт в `src/assistantd/`, этот каталог — веб-панель + встроенное эталонное ядро на TypeScript, которое повторяет контракты Этапа 1 из плана (`docs/superpowers/plans/2026-12-19-local-assistant-stage1.md`).
+`assistantd` — локальный автономный ассистент. Python-демон живёт в `src/assistantd/`, этот каталог — веб-панель и встроенное эталонное ядро на TypeScript для demo-режима (контракты Этапа 1 из плана `docs/superpowers/plans/2026-12-19-local-assistant-stage1.md`). Боевой режим панели — HTTP JSON-RPC Python-демона (`POST /rpc`); legacy Unix-сокет остаётся fallback.
 
 ## Требования
 
@@ -25,26 +25,31 @@ npx next typegen
 npx tsc --noEmit
 npm run lint
 npm run build
-npm test        # Vitest: 22 selftest-кейса, HTTP API /api/rpc, policy, редакция секретов, snooze-outbox
+npm test        # Vitest: 22 selftest-кейса, HTTP API /api/rpc, policy, редакция секретов, snooze-outbox, режим демона
 ```
 
-`npm test` не требует PostgreSQL и сети: ядро стенда поднимается на `MemoryStore`, HTTP-маршрут вызывается напрямую как функция, а `tests/web/setup.ts` на каждый тест сбрасывает `DATABASE_URL` и `ASSISTANTD_*`, чтобы окружение shell не влияло.
+`npm test` не требует PostgreSQL и внешней сети: ядро стенда поднимается на `MemoryStore`, HTTP-маршрут вызывается напрямую как функция, а `tests/web/setup.ts` на каждый тест сбрасывает `DATABASE_URL` и `ASSISTANTD_*`, чтобы окружение shell не влияло. Тесты режима демона (`tests/web/daemon.test.ts`) поднимают локальный фейковый HTTP-сервер на `127.0.0.1` и Unix-сокет во временном каталоге.
 
 ## Режимы
 
 | Режим | Состояние | Включение |
 |-------|-----------|-----------|
-| Встроенное ядро (стенд) | PostgreSQL при `DATABASE_URL`, иначе память | по умолчанию |
-| Демон (Unix-сокет) | напоминания и outbox — в SQLite демона; PostgreSQL не используется | `ASSISTANTD_SOCKET=/run/user/1000/assistantd/control.sock` + `ASSISTANTD_WEB_TOKEN` (≥ 32 символов) |
+| Демон, HTTP JSON-RPC Python | SQLite Python-демона; PostgreSQL и TS-хранилище не используются | `ASSISTANTD_RPC_URL=http://127.0.0.1:8787` + `ASSISTANTD_RPC_TOKEN=<bearer-токен демона>` + `ASSISTANTD_WEB_TOKEN` (≥ 32 символов) |
+| Демон, Unix-сокет (legacy fallback) | SQLite Python-демона | `ASSISTANTD_SOCKET=/run/user/1000/assistantd/control.sock` + `ASSISTANTD_WEB_TOKEN`; используется, только если `ASSISTANTD_RPC_URL` не задан |
+| Встроенное ядро (demo-режим) | PostgreSQL при `DATABASE_URL`, иначе память процесса | по умолчанию (ни `ASSISTANTD_RPC_URL`, ни `ASSISTANTD_SOCKET`) |
 
-В режиме демона проверка `ASSISTANTD_WEB_TOKEN` fail-closed: если переменная не задана или короче 32 символов, вызовы панели отклоняются. Встроенное хранилище в этом режиме держит только policy и аудит HTTP-панели.
+`ASSISTANTD_RPC_URL` — адрес HTTP-сервера Python-демона (`network.http` в его `policy.yaml`: `enabled: true`, `bind: 127.0.0.1`, порт, `allowed_cidrs: ["127.0.0.1/32"]`, `token_file: secrets/api_token`). Панель добавляет к базовому URL путь `/rpc` (`POST /rpc`, заголовок `Authorization: Bearer <ASSISTANTD_RPC_TOKEN>`); полный URL с `/rpc` тоже принимается. Токен читается из `token_file` демона и задаётся на сервере панели — в браузер он не попадает.
+
+В режиме демона панель проксирует в Python-демон методы `reminders.add|list|done|snooze|cancel`, `system.status`, `doctor`, `config.reload`. Параметры и ответы адаптируются: `reminders.list` принимает `status` (кроме `all`), `limit` и `search` применяются на стороне панели; `after` → `in`; ответы `reminders.*` переводятся в `dueAt`/`createdBy`/`snoozeCount`, `doctor` `{checks: [...]}` → массив, `system.status` → снимок панели. Остальные методы стенда (`outbox.list`, `audit.list`, `config.get/apply`, `system.paths`, `system.probe`, `system.fault/simulate/alert/shutdown/api_token`, `housekeeping.run`, `events.list`) Python-демон пока не предоставляет — панель отвечает `-32601` с явным текстом. `system.selftest` выполняется локально (проверка TS-ядра панели). SSE-событий от Python-демона нет, поэтому в режиме демона панель опрашивает статус и списки каждые 5 с.
+
+В режиме демона проверка `ASSISTANTD_WEB_TOKEN` fail-closed: если переменная не задана или короче 32 символов, вызовы панели (`/api/control`) отклоняются. Встроенное хранилище в этом режиме держит только аудит HTTP-панели; список напоминаний в SSR-загрузке пуст — клиент получает его после ввода токена веб-панели.
 
 Токен веб-панели вводится в разделе «Конфиг» / «Режим демона» и хранится только в памяти вкладки; сервер сравнивает его через `timingSafeEqual`.
 
 ## Доступ и безопасность
 
 * Панель (`/`, `/api/control`, `/api/events`) по умолчанию доступна только с loopback. Удалённый доступ к панели — только явным `ASSISTANTD_ALLOW_REMOTE_PANEL=1`; для удалённого управления предназначен HTTP API `/api/rpc`.
-* `POST /api/rpc` — сетевой JSON-RPC 2.0 из §10.5. По умолчанию выключен (`network.http.enabled=false`); включается через `config.apply`/policy. Аутентификация — `Authorization: Bearer <token>`; токен берётся из `ASSISTANTD_API_TOKEN` или генерируется ядром и выдаётся только loopback-панели методом `system.api_token`.
+* `POST /api/rpc` — сетевой JSON-RPC 2.0 из §10.5 для встроенного ядра (demo). По умолчанию выключен (`network.http.enabled=false`); включается через `config.apply`/policy. Аутентификация — `Authorization: Bearer <token>`; токен берётся из `ASSISTANTD_API_TOKEN` или генерируется ядром и выдаётся только loopback-панели методом `system.api_token`. В режиме демона сетевой API даёт сам Python-демон (`POST /rpc` на `network.http.bind:port` с его bearer-токеном из `network.http.token_file`).
 * Ответы HTTP API: `401` без/с неверным токеном, `403` при IP вне `allowed_cidrs`, `429` после `max_failed_auth` неудачных попыток, `413` при теле больше 64 KiB. CIDR проверяется по реальному peer IP из `server.mjs`, поэтому подделка `X-Forwarded-For` не помогает.
 * Тела запросов и параметры редактируются в аудите; значения токенов в аудит и ошибки не попадают.
 
@@ -122,6 +127,7 @@ CLI (`assistant`) говорит с демоном через сокет; код
 
 ## Чего здесь сознательно нет
 
+* Дублирующее TS-ядро оставлено только для demo-режима (встроенное ядро) и локального `system.selftest`; в режиме демона состояние читается и меняется только через Python-демон. Полного паритета разделов «Исходящие», «Журнал» и редактора policy в daemon-режиме нет: для этого Python-демону нужны методы `outbox.list/retry`, `audit.list`, `config.get/apply`, `system.paths/probe/fault/simulate/alert/shutdown/api_token`, `housekeeping.run`, `events.list` и поля `created_at/notified_at/generation` в `reminders.*` (см. `docs/STAGE1-WEB-STATUS.md`).
 * Telegram — в веб-стенде только исходящая доставка `sendMessage` и проверка `getMe` в `doctor`; входящий polling, команды и callback-кнопки реализованы в Python-демоне (`src/assistantd/`).
 * `run_script` / `systemctl` / песочница остаются за рамками стенда: веб-стенд не выполняет shell; `sd_notify` и systemd watchdog есть в Python-демоне.
 * Браузерных тестов UI нет: ядро и HTTP-маршруты покрыты Vitest (`npm test`), а 22 selftest-кейса по-прежнему запускаются и в панели (раздел «Система»), и через RPC `system.selftest`.
@@ -135,4 +141,4 @@ CLI (`assistant`) говорит с демоном через сокет; код
 - [План реализации — Этап 1](docs/superpowers/plans/2026-12-19-local-assistant-stage1.md)
 - [Статус веб-стенда и замечания](docs/STAGE1-WEB-STATUS.md)
 
-Управление Python-демоном — через CLI `assistant` (Unix-сокет) и его HTTP JSON-RPC (`network.http`, по умолчанию выключен), см. раздел «Python-демон» выше.
+Управление Python-демоном — через CLI `assistant` (Unix-сокет) и его HTTP JSON-RPC (`network.http`, по умолчанию выключен), см. раздел «Python-демон» выше. Чтобы веб-панель работала через HTTP JSON-RPC демона: включите `network.http` в `policy.yaml` демона, положите токен (≥ 32 байт) в `secrets/api_token` (0600) и запустите панель с `ASSISTANTD_RPC_URL=http://127.0.0.1:8787`, `ASSISTANTD_RPC_TOKEN=<токен>` и `ASSISTANTD_WEB_TOKEN=<секрет панели ≥ 32 символов>`.

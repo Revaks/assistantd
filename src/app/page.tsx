@@ -2,6 +2,7 @@ import { headers } from "next/headers";
 import { getEngine } from "@/core/engine";
 import { Panel } from "@/components/Panel";
 import { EXPECTED_TABLES } from "@/core/types";
+import { daemonStatus } from "@/core/daemon";
 import { isDbConfigured } from "@/db";
 import { isPanelPeerAllowed, PEER_IP_HEADER } from "@/lib/peer";
 import type { Bootstrap, StatusSnapshot } from "@/lib/panel";
@@ -39,6 +40,7 @@ function fallbackStatus(note: string): StatusSnapshot {
       auth_window_seconds: 300,
     },
     socket: { path: null, reachable: null, env_required: false },
+    rpc: { url: null, reachable: null, token_configured: false },
     faults: { desktop: false, telegram: false },
   };
 }
@@ -62,20 +64,30 @@ export default async function Page() {
 
   try {
     const engine = await getEngine();
-    const ctx = { transport: "internal", actor: "panel", actorId: "ssr", remote: false } as const;
-    const [status, reminders, outbox, audit] = await Promise.all([
-      engine.status(),
-      engine.reminders.list({ status: "all", limit: 60 }),
-      engine.store.listOutbox({ status: "all", limit: 60 }),
-      engine.audit.list({ limit: 80 }),
-    ]);
-    void ctx;
-    bootstrap = {
-      status: status as unknown as StatusSnapshot,
-      reminders,
-      outbox,
-      audit,
-    };
+    if (engine.mode === "daemon") {
+      // В режиме демона состояние — у Python-демона; список напоминаний клиент
+      // получает через /api/control уже с ASSISTANTD_WEB_TOKEN (как и раньше).
+      const endpoint = engine.daemonEndpoint();
+      bootstrap = {
+        ...bootstrap,
+        status: endpoint ? await daemonStatus(endpoint) : fallbackStatus("режим демона без транспорта"),
+      };
+    } else {
+      const ctx = { transport: "internal", actor: "panel", actorId: "ssr", remote: false } as const;
+      const [status, reminders, outbox, audit] = await Promise.all([
+        engine.status(),
+        engine.reminders.list({ status: "all", limit: 60 }),
+        engine.store.listOutbox({ status: "all", limit: 60 }),
+        engine.audit.list({ limit: 80 }),
+      ]);
+      void ctx;
+      bootstrap = {
+        status: status as unknown as StatusSnapshot,
+        reminders,
+        outbox,
+        audit,
+      };
+    }
   } catch (err) {
     bootstrap = {
       ...bootstrap,

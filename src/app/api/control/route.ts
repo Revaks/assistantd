@@ -1,6 +1,7 @@
 import { ensureSession } from "@/lib/session";
 import { getEngine } from "@/core/engine";
 import { dispatchRpc, readBody } from "@/core/dispatch";
+import { daemonStatus } from "@/core/daemon";
 import { consume } from "@/lib/rateLimit";
 import { isPanelPeerAllowed, requestPeerIp } from "@/lib/peer";
 
@@ -63,6 +64,13 @@ export async function GET(request: Request): Promise<Response> {
   }
   const { sessionId } = await ensureSession();
   const engine = await getEngine();
-  const status = await engine.status();
-  return Response.json({ ...status, session_id: sessionId });
+  // В режиме демона статус (counts/version/channels) берётся у самого Python-демона:
+  // встроенное хранилище TS-ядра в этом режиме пустое.
+  const status =
+    engine.mode === "daemon"
+      ? engine.daemonEndpoint()
+        ? await daemonStatus(engine.daemonEndpoint()!)
+        : await engine.status()
+      : await engine.status();
+  return Response.json({ ...(status as unknown as Record<string, unknown>), session_id: sessionId });
 }

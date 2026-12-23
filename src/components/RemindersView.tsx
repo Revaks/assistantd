@@ -212,7 +212,8 @@ function ReminderRow({ row, now, busy }: { row: Reminder; now: number; busy: boo
           <p className="mt-1.5 whitespace-pre-wrap break-words text-sm text-mist-200">{row.text}</p>
           <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-mist-500">
             <span>
-              создан {formatLocal(row.createdAt)} · {row.createdBy}
+              {row.createdAt ? `создан ${formatLocal(row.createdAt)} · ` : ""}
+              {row.createdBy}
             </span>
             {row.notifiedAt && <span>уведомлён {formatLocal(row.notifiedAt)}</span>}
           </div>

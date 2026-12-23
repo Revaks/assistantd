@@ -12,6 +12,9 @@ export function ConfigView() {
   const [draft, setDraft] = useState("");
   const [draftError, setDraftError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
+  const daemon = status?.mode === "daemon";
+  const daemonHttp = daemon && Boolean(status?.rpc?.url);
+  const rpcReachable = status?.rpc?.reachable ?? null;
 
   useEffect(() => {
     if (loaded) return;
@@ -109,7 +112,7 @@ export function ConfigView() {
 
       <Card
         title="Режим демона"
-        subtitle="если ASSISTANTD_SOCKET задан, панель проксирует вызовы в Unix-сокет боевого демона"
+        subtitle="ASSISTANTD_RPC_URL — HTTP JSON-RPC Python-демона; ASSISTANTD_SOCKET — legacy fallback через Unix-сокет"
       >
         <div className="space-y-3">
           <Field
@@ -126,28 +129,48 @@ export function ConfigView() {
             />
           </Field>
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={status?.mode === "daemon" ? "warn" : "info"}>
-              режим: {status?.mode === "daemon" ? "демон" : "встроенное ядро"}
+            <Badge tone={daemon ? "warn" : "info"}>
+              режим: {daemon ? (daemonHttp ? "демон (HTTP JSON-RPC)" : "демон (unix socket)") : "встроенное ядро"}
             </Badge>
-            <Badge tone={status?.socket.reachable ? "ok" : status?.mode === "daemon" ? "bad" : "muted"}>
-              сокет: {status?.socket.reachable === null ? "не проверялся" : status?.socket.reachable ? "доступен" : "недоступен"}
-            </Badge>
-            <Mono className="text-mist-500">{status?.socket.path ?? "—"}</Mono>
+            {daemonHttp ? (
+              <Badge tone={rpcReachable ? "ok" : "bad"}>
+                HTTP JSON-RPC:{" "}
+                {rpcReachable === null ? "не проверялся" : rpcReachable ? "доступен" : "недоступен"}
+              </Badge>
+            ) : (
+              <Badge tone={status?.socket.reachable ? "ok" : daemon ? "bad" : "muted"}>
+                сокет:{" "}
+                {status?.socket.reachable === null
+                  ? "не проверялся"
+                  : status?.socket.reachable
+                    ? "доступен"
+                    : "недоступен"}
+              </Badge>
+            )}
+            <Mono className="text-mist-500">{daemonHttp ? (status?.rpc?.url ?? "—") : (status?.socket.path ?? "—")}</Mono>
           </div>
         </div>
       </Card>
 
       <Card title="Сессия и буфер уведомлений" subtitle="cookie assistant-preview валидируется как UUID (фикс P1-12)">
         {!policy ? (
-          <EmptyState title="Загрузка конфигурации…" />
+          daemon ? (
+            <EmptyState
+              title="Редактор policy в режиме демона недоступен"
+              hint="Python-демон отдаёт только config.reload; policy демона лежит в его policy.yaml и применяется перезагрузкой"
+            />
+          ) : (
+            <EmptyState title="Загрузка конфигурации…" />
+          )
         ) : (
           <div className="space-y-2 text-[13px] text-mist-300">
             <p>
               id сессии: <Mono>{status?.session_id ?? "—"}</Mono>
             </p>
             <p className="text-mist-500">
-              Режим боевого демона не хранит состояние в PostgreSQL панели: данные берутся из сокета. В стенде
-              состояние одно на процесс — как у демона, единственный писатель выбирается по lease.
+              {daemonHttp
+                ? "Данные берутся из HTTP JSON-RPC Python-демона (POST /rpc, bearer-токен сервера ASSISTANTD_RPC_TOKEN); PostgreSQL панели не используется."
+                : "Режим боевого демона не хранит состояние в PostgreSQL панели: данные берутся из сокета. В стенде состояние одно на процесс — как у демона, единственный писатель выбирается по lease."}
             </p>
           </div>
         )}
