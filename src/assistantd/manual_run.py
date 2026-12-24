@@ -286,14 +286,16 @@ class ManualRunner:
     def confirmation_timeout(self) -> timedelta:
         return parse_duration(self._policy_provider().defaults.confirmation_timeout)
 
-    def script_command(self, name: str, args: Sequence[str]) -> tuple[PreparedCommand | None, str | None]:
+    def script_command(
+        self, name: str, args: Sequence[str], *, unit: str | None = None,
+    ) -> tuple[PreparedCommand | None, str | None]:
         policy = self._policy_provider()
         script = policy.scripts.get(name)
         if script is None:
             return None, f"скрипт или job «{name}» не найден"
         path = (self._config_dir / script.path).resolve()
         timeout = int(parse_duration(script.timeout).total_seconds())
-        unit = _new_unit()
+        unit = _new_unit() if unit is None else unit       # the confirmation keeps one unit for its whole life
         argv = systemd_run_argv(
             properties=script_properties(script, timeout), working_directory=path.parent,
             argv=[str(path), *args], unit=unit)
@@ -305,12 +307,14 @@ class ManualRunner:
             unit=unit)
         return prepared, None
 
-    def shell_command(self, command: str) -> tuple[PreparedCommand | None, str | None]:
+    def shell_command(
+        self, command: str, *, unit: str | None = None,
+    ) -> tuple[PreparedCommand | None, str | None]:
         manual = self._manual()
         if manual is None or not manual.shell.enabled:
             return None, "/sh выключен в policy (telegram.manual.shell.enabled=false)"
         timeout = int(parse_duration(manual.shell.timeout).total_seconds())
-        unit = _new_unit()
+        unit = _new_unit() if unit is None else unit       # the confirmation keeps one unit for its whole life
         argv = systemd_run_argv(
             properties=shell_properties(timeout), working_directory=self._home,
             argv=[SHELL, "-c", command], unit=unit)

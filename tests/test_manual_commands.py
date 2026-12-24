@@ -176,6 +176,7 @@ async def test_approve_runs_the_prepared_command_and_posts_the_result(tmp_path):
     assert (call["timeout"], call["max_output"]) == (30, 65536)
     assert call["unit"].startswith("assistantd-manual-") and f"--unit={call['unit']}" in argv
     row = s.confirmations.get(1)
+    assert row.payload["unit"] == call["unit"]          # исполняется ровно тот юнит, что записан в payload
     assert (row.status, row.resolved_at) == (APPROVED, T0)
     messages = texts(s)
     assert messages[1] == "▶️ Запускаю…"
@@ -334,6 +335,7 @@ async def test_sh_enabled_requests_confirmation_and_runs_in_the_shell(tmp_path):
     assert props == ["NoNewPrivileges=yes", "PrivateTmp=yes", "RuntimeMaxSec=45s"]
     assert not any(prop.startswith("ProtectSystem") for prop in props)
     assert (call["timeout"], call["max_output"]) == (45, 2048)
+    assert row.payload["unit"] == call["unit"]
     assert texts(s)[-1].startswith("✅ Команда выполнена (код 0)")
     assert audit_rows(s)[-1] == ("user", "1", "manual.shell", "shell", "ok", "exit=0 timeout=False")
 
@@ -563,6 +565,40 @@ def test_stale_manual_units_lists_units_of_unfinished_confirmations(tmp_path):
     assert stale_manual_units(s.confirmations) == ["assistantd-manual-old"]
     with s.db.transaction():
         recover_confirmations(confirmations=s.confirmations, audit=s.audit, outbox=s.outbox, now=T0)
+    assert stale_manual_units(s.confirmations) == []
+
+
+async def test_confirmation_payload_keeps_the_unit_that_runs_and_recovery_stops_it(tmp_path, monkeypatch):
+    from assistantd import manual_run
+    s = build(tmp_path)
+    await send(s, 1, "/run backup")
+    payload_unit = s.confirmations.get(1).payload["unit"]
+    s.executor.gate = asyncio.Event()
+    assert await send(s, 2, callback_data="manual:approve:1") is True
+    await asyncio.wait_for(s.executor.started.wait(), 2.0)
+    assert s.executor.calls[0]["unit"] == payload_unit
+    # аварийное падение: задачи снимаются без shutdown(), строка остаётся approved с NULL resolved_at
+    tasks = list(s.handler._tasks)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    s.handler._tasks.difference_update(tasks)
+    row = s.confirmations.get(1)
+    assert (row.status, row.resolved_at) == (APPROVED, None)
+    stale = stale_manual_units(s.confirmations)
+    assert stale == [payload_unit]
+    stopped = []
+
+    async def fake_stop(unit):
+        stopped.append(unit)
+
+    monkeypatch.setattr(manual_run, "_stop_unit", fake_stop)
+    await manual_run.stop_units(stale)                  # порядок daemon: остановить юнит до пометки expired
+    assert stopped == [payload_unit]
+    with s.db.transaction():
+        recover_confirmations(confirmations=s.confirmations, audit=s.audit, outbox=s.outbox, now=T0)
+    row = s.confirmations.get(1)
+    assert (row.status, row.resolved_at) == (EXPIRED, T0)
     assert stale_manual_units(s.confirmations) == []
 
 

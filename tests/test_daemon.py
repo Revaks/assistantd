@@ -1474,8 +1474,10 @@ async def test_startup_recovery_expires_interrupted_and_overdue_manual_confirmat
                                                                                       monkeypatch):
     from assistantd import manual_run
     stopped_units = []
+    seen_at_stop = []
 
     async def fake_stop_unit(unit):
+        seen_at_stop.append((unit, db_rows(p, "SELECT status FROM pending_confirmations ORDER BY id")))
         stopped_units.append(unit)
 
     monkeypatch.setattr(manual_run, "_stop_unit", fake_stop_unit)
@@ -1498,6 +1500,8 @@ async def test_startup_recovery_expires_interrupted_and_overdue_manual_confirmat
         rows = db_rows(p, "SELECT status, resolved_at IS NOT NULL FROM pending_confirmations ORDER BY id")
         assert rows == [("expired", 1), ("expired", 1)]
         assert stopped_units == ["assistantd-manual-crashed"]      # юнит упавшего демона остановлен
+        # порядок §12.1: юнит останавливается ДО того, как строки помечены expired
+        assert seen_at_stop == [("assistantd-manual-crashed", [("approved",), ("pending",)])]
         audits = db_rows(p, "SELECT action, result, detail FROM audit_log "
                             "WHERE action IN ('manual.run_script', 'manual.shell') ORDER BY id")
         assert audits == [("manual.run_script", "expired", "expired"),

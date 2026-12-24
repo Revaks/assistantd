@@ -249,14 +249,16 @@ class Daemon:
         await self._reminders.fire_due(now, at_start=True)   # anything overdue while off is missed (spec §12.1)
         if was_unclean:
             self._alert("assistantd: перезапуск после сбоя")
+        confirmations = ConfirmationRepo(self._db)
+        stale_units = stale_manual_units(confirmations)
+        if stale_units:
+            # stop the units FIRST: if the daemon dies here the rows are still approved, so the next
+            # start retries the stop (the spec §12.1 order: stop the unit, then mark expired)
+            await stop_units(stale_units)
         with self._db.transaction():
-            confirmations = ConfirmationRepo(self._db)
-            stale_units = stale_manual_units(confirmations)
             recovered = recover_confirmations(
                 confirmations=confirmations, audit=self._audit,
                 outbox=self._outbox_repo, now=now)
-        if stale_units:
-            await stop_units(stale_units)              # the crashed daemon could not stop them itself
         if recovered["expired"] or recovered["interrupted"]:
             self._wake_outbox()
 

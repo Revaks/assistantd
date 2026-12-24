@@ -463,16 +463,18 @@ class TelegramCommandHandler:
     def _prepare_from_confirmation(self, confirmation: Confirmation) -> tuple[PreparedCommand | None, str | None]:
         if self._manual is None:
             return None, "ручное управление не настроено"
+        raw_unit = confirmation.payload.get("unit")
+        unit = raw_unit if isinstance(raw_unit, str) and raw_unit else None
         if confirmation.kind == KIND_SHELL:
             command = confirmation.payload.get("command")
             if not isinstance(command, str):
                 return None, "повреждённое подтверждение"
-            return self._manual.shell_command(command)
+            return self._manual.shell_command(command, unit=unit)
         if confirmation.kind == KIND_SCRIPT:
             raw_args = confirmation.payload.get("args", [])
             if not isinstance(raw_args, list):
                 return None, "повреждённое подтверждение"
-            return self._manual.script_command(confirmation.def_id, tuple(str(a) for a in raw_args))
+            return self._manual.script_command(confirmation.def_id, tuple(str(a) for a in raw_args), unit=unit)
         return None, "неизвестный вид команды"
 
     def _manual_press(
@@ -563,9 +565,9 @@ class TelegramCommandHandler:
             error = "пользователь больше не в allowlist"
             detail = "not_allowed"
         elif prepared.kind == KIND_SHELL:
-            fresh, error = self._manual.shell_command(prepared.command or "")
+            fresh, error = self._manual.shell_command(prepared.command or "", unit=prepared.unit)
         elif prepared.kind == KIND_SCRIPT:
-            fresh, error = self._manual.script_command(prepared.target, prepared.args)
+            fresh, error = self._manual.script_command(prepared.target, prepared.args, unit=prepared.unit)
         else:
             error = "неизвестный вид команды"
         if fresh is None:
