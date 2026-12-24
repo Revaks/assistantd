@@ -1,17 +1,195 @@
 # assistantd
 
-Локальный автономный ИИ-ассистент для Linux-системы: напоминания и таймеры, мониторинг состояния с алертами, автоматические реакции по правилам, управление через Telegram, локальную сеть и Tailscale. В перспективе — запуск скриптов и цепочек по расписанию и LLM-управленец.
+Локальный автономный ассистент для Linux: напоминания и таймеры, уведомления в Telegram и на рабочий стол, управление из Telegram (включая ручной запуск allow-list скриптов и ad-hoc shell за явным флагом), JSON-RPC API по Unix-сокету и HTTP и веб-панель. Демон работает от обычного пользователя, без sudo; секреты не попадают в логи, аудит и сообщения об ошибках.
 
-## Документы
+Источник истины по контрактам — [спецификация](docs/superpowers/specs/2026-12-19-local-assistant-design.md) и [план Этапа 1](docs/superpowers/plans/2026-12-19-local-assistant-stage1.md). Подробные инструкции по запуску и настройке — [RUNNING.md](RUNNING.md).
+
+## Что уже реализовано
+
+### Python-демон (`src/assistantd/`) — Этап 1 полностью
+
+- **Конфигурация** `policy.yaml` (`$XDG_CONFIG_HOME/assistantd/policy.yaml`): pydantic v2, `extra=forbid`, проверка перекрёстных ссылок и путей скриптов; `reload` по `SIGHUP` и `config.reload` с last-known-good и критическим алертом при ошибке.
+- **Хранилище**: SQLite (12 таблиц из §6.2, WAL, версионированные миграции, файл 0600, каталог 0700), ежедневная retention-очистка (`housekeeping`).
+- **Напоминания**: на интервал (`in: "30m"`) и абсолютное время (`at`), `snooze`/`done`/`cancel`, misfire-правило (просроченные при старте и после простоя), кнопки «Готово»/«Отложить» в Telegram.
+- **Outbox**: ретраи с backoff `5s · 2^n` до 1 часа, максимум 10 попыток, учёт `429 retry_after`, постоянные ошибки → `dead`; дедупликация по `dedup_key`; desktop-канал (`notify-send`, одна попытка) и Telegram.
+- **Telegram-канал**: long polling (aiogram), строгий allowlist `user_id`, только личные чаты, дедупликация `update_id`, токен из `secrets/telegram_token` (0600). Команды: `/status`, `/reminders`, `/remind in|at …`, `/cancel <id>`, `/run …`, `/sh …`, `/help`.
+- **Ручное управление из Telegram (уровни 2–3)** — см. ниже.
+- **JSON-RPC API**:
+  - Unix-сокет `$XDG_RUNTIME_DIR/assistantd/control.sock` (0600, каталог 0700, проверка UID через `SO_PEERCRED`, JSON-RPC 2.0 построчно, пакеты);
+  - HTTP `POST /rpc` (опционально, `network.http`): bearer-токен из `secrets/api_token` (0600, ≥ 32 байт), allowlist CIDR по реальному IP соединения, лимит неудачных попыток (`429`), тело до 1 МиБ (`413`), по умолчанию выключен;
+  - методы: `system.status`, `reminders.add|list|done|snooze|cancel`, `config.reload`, `doctor`.
+- **CLI `assistant`** (через Unix-сокет): `status`, `remind TEXT (--in DUR | --at TS)`, `reminders list|done|snooze|cancel`, `reload`, `doctor`; коды выхода 0 / 1 / 2.
+- **Жизненный цикл**: `daemon.lock` (один экземпляр, отказ под root), стартовая сверка (§12.1: прерванные runs, просроченные напоминания, восстановление подтверждений), `sd_notify` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`), корректная остановка, JSON-логи, `doctor` (8 проверок).
+- **Аудит**: все действия и отказы политики в `audit_log`, секреты редактируются (`***`).
+
+### Ручное управление из Telegram (уровни 2–3)
+
+- `/run <имя> [аргументы…]` — запуск allow-list скрипта из `policy.scripts` (если скрипта с таким именем нет, ищется job — путь для Этапа 4; аргументы разбираются `shlex`, без shell, ≤ 32 аргументов по 4096 символов).
+- `/sh <команда>` — произвольная shell-команда; **выключена по умолчанию** (`telegram.manual.shell.enabled: false`), `timeout: 60s`, `max_output: 4096` байт на поток.
+- По умолчанию (`telegram.manual.confirm: true`) обе команды требуют подтверждения inline-кнопками «✅ Выполнить» / «❌ Отмена» (`manual:approve:<id>` / `manual:deny:<id>`, срок `defaults.confirmation_timeout` = 10m); кнопка принимается только тем же `user_id` в том же личном чате; повторный клик, параллельный `deny` и `approve` после истечения не дают второго запуска. `confirm: false` запускает сразу (с аудитом).
+- Исполнение — от пользователя, без sudo: `systemd-run --user --quiet --pipe --wait --collect --unit=assistantd-manual-<id>` с `NoNewPrivileges=yes`, `PrivateTmp=yes`, `RuntimeMaxSec=<N>s`; для `/run` — плюс песочница скрипта (`ProtectSystem=strict`, `ReadWritePaths`, `MemoryMax`, `CPUQuota`); для `/sh` — без `ProtectSystem=strict`, рабочий каталог — домашний. Аргументы/команда идут после `--`.
+- Таймаут, отмена, остановка демона, рестарт Telegram на reload и стартовая сверка после падения останавливают transient-юнит (`systemctl --user kill --signal=SIGKILL` + `stop`); имя юнита хранится в payload подтверждения. Вывод каждого потока сохраняется хвостом и приходит в чат с пометкой обрезки.
+- Предохранители: `defaults.dry_run: true` блокирует `/run` и `/sh`; не больше 8 ожидающих подтверждений на пользователя и 4 одновременно исполняемых команд; policy перепроверяется перед approve и перед запуском; аудит `manual.run_script` / `manual.run_job` / `manual.shell` с редакцией секретов.
+- Оговорка: `PrivateTmp=yes` делает `/tmp` приватным для юнита — скрипты должны лежать в каталоге конфигурации (например, `~/.config/assistantd/scripts/`), а не в `/tmp`.
+
+### Веб-панель и веб-стенд (`src/app/`, `src/components/`, `src/core/`) — Этап 1
+
+- Next.js 16 + TypeScript; панель «Напоминания / Исходящие / Журнал / Система / Конфиг» и HTTP API `/api/rpc`, `/api/control`, `/api/events` (SSE), `/api/health`.
+- Три режима:
+  - **демон по HTTP JSON-RPC** (рабочий): `ASSISTANTD_RPC_URL` + `ASSISTANTD_RPC_TOKEN` + `ASSISTANTD_WEB_TOKEN`;
+  - **демон по Unix-сокету** (legacy fallback): `ASSISTANTD_SOCKET` + `ASSISTANTD_WEB_TOKEN`;
+  - **встроенное TS-ядро** (demo): PostgreSQL при `DATABASE_URL`, иначе память процесса; полный набор контрактов Этапа 1, `system.selftest` 22/22.
+- В режиме демона панель работает через Python-демон (`reminders.*`, `system.status`, `doctor`, `config.reload`); разделы «Исходящие», «Журнал», редактор policy и сценарии в этом режиме недоступны — Python-демон пока не отдаёт соответствующие методы (список — в [docs/STAGE1-WEB-STATUS.md](docs/STAGE1-WEB-STATUS.md)).
+- Тесты: Vitest, 92 теста (`npm test`) без PostgreSQL и внешней сети; 22 selftest-кейса запускаются и в панели.
+
+### Проверки
+
+```sh
+.venv/bin/pytest -q          # Python: 776 тестов (живые тесты systemd-run пропускаются без systemd --user)
+npm test                     # веб-стенд: 92 теста (Vitest)
+npm run typecheck
+npm run lint
+npm run build
+```
+
+## Что пока не реализовано
+
+- **Этап 2** — мониторинг (проверки диска/памяти/сервисов/Tailscale/сети), состояния, дебаунс/гистерезис, алерты.
+- **Этап 3** — правила и автореакции: `rules.yaml`, executor `notify`/`run_script`/`systemctl`, лимиты, breaker, dry-run, подтверждения.
+- **Этап 4** — jobs: `jobs.yaml`, cron/interval/at, misfire-политики, ручной запуск job (`/run <job>` зарезервирован, но jobs ещё не подключены; сейчас имя ищется только в `policy.scripts`).
+- **Этап 5** — LLM-интерфейс и LLM-управленец.
+- **Веб-панель в daemon-режиме**: «Исходящие», «Журнал», редактор policy, сценарии и `system.api_token` требуют методов Python-демона, которых ещё нет (панель отвечает `-32601` с явным текстом); браузерных тестов UI нет.
+- Для команд `/sh`/`/run` с `confirm: false` и аварийной остановки демона transient-юнит не восстанавливается на старте (его время ограничено `RuntimeMaxSec`); для подтверждённых команд юнит сохраняется в payload и останавливается при стартовой сверке.
+
+## Быстрый старт: Python-демон
+
+Требования: Linux, Python ≥ 3.12 (проверено на 3.14), опционально `notify-send` (desktop), `systemd --user` (ручные команды `/run` и `/sh`), Telegram-бот.
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install -e .
+.venv/bin/python -m assistantd version
+.venv/bin/python -m assistantd run      # демон: JSON-логи в stdout, READY/WATCHDOG/STOPPING в systemd
+```
+
+Если в `.venv` уже стояла прежняя версия пакета, после обновления кода выполните `.venv/bin/pip install -e .` ещё раз; консольный скрипт `.venv/bin/assistantd` тогда обновится (или запускайте `.venv/bin/python -m assistantd`).
+
+Конфигурация (по умолчанию `~/.config/assistantd/`):
+
+```yaml
+# policy.yaml — минимальный пример с Telegram, ручным управлением и HTTP API
+telegram:
+  allowed_user_ids: [100000001]        # ваш Telegram user_id
+  manual:
+    confirm: true                      # inline-кнопка подтверждения для /run и /sh
+    shell:
+      enabled: false                   # /sh <команда> — выключено по умолчанию
+      timeout: 60s                     # 1s..10m
+      max_output: 4096                 # байт на поток, 64..65536
+desktop:
+  enabled: true
+network:
+  http:
+    enabled: false                     # включите и задайте token_file для POST /rpc
+    bind: 127.0.0.1
+    port: 8787
+    allowed_cidrs: ["127.0.0.1/32"]
+    token_file: secrets/api_token      # 0600, ≥ 32 байт, относительно каталога конфигурации
+scripts:
+  backup_tmp:
+    path: scripts/backup_tmp.sh        # относительно каталога конфигурации, исполняемый файл
+    timeout: 120s
+    sandbox:
+      read_write_paths: ["/tmp"]
+      memory_max: 256M
+      cpu_quota: "50%"
+```
+
+Секреты: `secrets/telegram_token` (токен бота, 0600) и `secrets/api_token` (bearer-токен HTTP API, 0600, ≥ 32 байт; нужен при `network.http.enabled: true`). Данные: `~/.local/share/assistantd/state.db`; сокет: `$XDG_RUNTIME_DIR/assistantd/control.sock`. Полное описание всех полей policy и установки systemd-юнита — в [RUNNING.md](RUNNING.md#python-демон-assistantd).
+
+CLI (общается с демоном через Unix-сокет; после установки — `.venv/bin/assistant`):
+
+```sh
+.venv/bin/assistant status
+.venv/bin/assistant remind "чай" --in 30m
+.venv/bin/assistant remind "позвонить" --at 2026-12-20T09:00
+.venv/bin/assistant reminders list [--status pending|notified|done|cancelled]
+.venv/bin/assistant reminders done 3
+.venv/bin/assistant reminders snooze 3 10
+.venv/bin/assistant reminders cancel 3
+.venv/bin/assistant reload
+.venv/bin/assistant doctor
+```
+
+Telegram-команды: `/status`, `/reminders`, `/remind in 30m текст`, `/remind at 2026-12-20T09:00 текст`, `/cancel <id>`, `/run <имя> [аргументы…]`, `/sh <команда>` (если включено), `/help`.
+
+Ручное управление (подтверждение приходит сообщением с кнопками):
+
+```text
+/run backup_tmp --fast
+/run backup_tmp
+/sh df -h /
+```
+
+HTTP API демона (при `network.http.enabled: true`; токен из `secrets/api_token`):
+
+```sh
+curl -s -X POST http://127.0.0.1:8787/rpc \
+  -H "Authorization: Bearer $(cat ~/.config/assistantd/secrets/api_token)" \
+  -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"reminders.add","params":{"text":"перерыв","in":"10m"}}'
+```
+
+Установка systemd-юнита (`Type=notify`, `Restart=always`, `WatchdogSec=60`, `NoNewPrivileges=true`):
+
+```sh
+ln -sf "$PWD/.venv/bin/assistantd" ~/.local/bin/assistantd
+install -Dm644 systemd/assistantd.service ~/.config/systemd/user/assistantd.service
+systemctl --user enable --now assistantd
+loginctl enable-linger "$USER"
+```
+
+## Быстрый старт: веб-панель
+
+Требования: Node.js 22.12+; PostgreSQL нужен только для demo-режима встроенного ядра (без `DATABASE_URL` — память процесса).
+
+```sh
+npm ci
+npm run build
+
+# demo-режим (встроенное TS-ядро):
+npm run start -- -H 127.0.0.1 -p 3000
+
+# режим демона по HTTP JSON-RPC (в policy.yaml демона network.http.enabled: true):
+ASSISTANTD_RPC_URL=http://127.0.0.1:8787 \
+ASSISTANTD_RPC_TOKEN="$(cat ~/.config/assistantd/secrets/api_token)" \
+ASSISTANTD_WEB_TOKEN="<секрет панели ≥ 32 символов>" \
+npm run start -- -H 127.0.0.1 -p 3000
+```
+
+Панель доступна только с loopback; секрет `ASSISTANTD_WEB_TOKEN` вводится в разделе «Конфиг» → «Режим демона» и хранится только в памяти вкладки (до ввода панель показывает только транспорт и статус «закрыто»). Для legacy-режима используйте `ASSISTANTD_SOCKET=/run/user/1000/assistantd/control.sock` вместо `ASSISTANTD_RPC_URL`/`ASSISTANTD_RPC_TOKEN`. Переменные окружения и описание `.env.example` — в [RUNNING.md](RUNNING.md).
+
+## Структура репозитория
+
+- `src/assistantd/` — Python-демон: `daemon.py`, `api.py`, `rpc.py`, `reminders.py`, `scheduler.py`, `outbox_sender.py`, `manual_run.py`, `housekeeping.py`, `cli.py`, `config/`, `store/`, `channels/`.
+- `src/app/`, `src/components/`, `src/core/`, `src/lib/`, `src/db/`, `server.mjs` — веб-панель Next.js и встроенное TS-ядро demo-режима.
+- `tests/` — pytest (Python); `tests/web/` — Vitest (веб-стенд).
+- `systemd/assistantd.service` — пользовательский юнит systemd.
+- `docs/superpowers/specs/`, `docs/superpowers/plans/` — спецификация и план Этапа 1.
+- [RUNNING.md](RUNNING.md) — подробные инструкции по запуску, настройке и проверкам.
+- [docs/STAGE1-WEB-STATUS.md](docs/STAGE1-WEB-STATUS.md) — история замечаний и детали веб-стенда Этапа 1.
+
+## Безопасность и ограничения
+
+- Демон работает от пользователя, отказывается запускаться под root; БД 0600, каталог данных 0700, сокет 0600 с проверкой UID через `SO_PEERCRED`.
+- Токены хранятся в файлах 0600, не пишутся в YAML, БД, логи, аудит и тексты ошибок; аргументы в аудите редактируются.
+- HTTP API по умолчанию выключен; при включении обязательны bearer-токен, непустой `allowed_cidrs` и файл токена 0600 (≥ 32 байт). Наружу порт не публикуется; для удалённого доступа рекомендован Tailscale Serve.
+- Панель по умолчанию только loopback; удалённый доступ — явным `ASSISTANTD_ALLOW_REMOTE_PANEL=1`, для внешних клиентов — HTTP API.
+- Ручное управление из Telegram: доступ к аккаунту из allowlist даёт запуск allow-list скриптов, а при включённом `/sh` — произвольных команд от вашего пользователя. Подтверждение inline-кнопкой, `dry_run`, лимиты и `NoNewPrivileges=yes` снижают риск, но не заменяют защиту Telegram-аккаунта; sudo не используется.
+
+## Документация
 
 - [Дизайн и спецификация](docs/superpowers/specs/2026-12-19-local-assistant-design.md)
 - [План реализации — Этап 1](docs/superpowers/plans/2026-12-19-local-assistant-stage1.md)
-- [Замечания и следующие шаги](NEXT_STEPS.md)
+- [RUNNING.md — запуск и настройка](RUNNING.md)
 - [Статус веб-стенда Этапа 1](docs/STAGE1-WEB-STATUS.md)
-
-## Код
-
-- **Python-демон** (`src/assistantd/`): напоминания на интервал и абсолютное время, Unix-сокет, CLI, systemd, доставка через `notify-send`, журнал событий. Инструкция — раздел «Автономная часть» в [RUNNING.md](RUNNING.md).
-- **Веб-стенд Этапа 1** (Next.js + TypeScript-эталонное ядро): встроенное ядро повторяет контракты плана (12 таблиц, outbox с ретраями, JSON-RPC, аудит, policy, doctor), HTTP JSON-RPC `/api/rpc`, панель с SSE; умеет работать без PostgreSQL (память) или проксировать вызовы в Unix-сокет Python-демона. Инструкция — [RUNNING.md](RUNNING.md), детали и проверки — [docs/STAGE1-WEB-STATUS.md](docs/STAGE1-WEB-STATUS.md).
-
-Конфигурация YAML, Telegram-команды и полный перенос Python-демона на план Этапа 1 (Tasks 1–15) ещё не реализованы.

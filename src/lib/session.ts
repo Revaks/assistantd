@@ -10,7 +10,7 @@ export function isUuid(value: string | undefined | null): value is string {
 }
 
 /**
- * Фикс замечания P1-12: битая cookie не должна превращаться в общую ошибку —
+ * Битая cookie не должна превращаться в общую ошибку —
  * значение проверяется как UUID и при необходимости заменяется свежим.
  */
 export async function ensureSession(): Promise<{ sessionId: string; created: boolean }> {

@@ -2,8 +2,8 @@ import { defineConfig } from "drizzle-kit";
 import { config as loadEnv } from "dotenv";
 
 /**
- * Фикс замечания P1-7: креды больше не захардкожены в репозитории —
- * drizzle-kit читает DATABASE_URL из окружения (.env локально, секреты CI — из CI).
+ * Креды не хранятся в репозитории: drizzle-kit читает DATABASE_URL
+ * из окружения (.env локально, секреты CI — из CI).
  */
 loadEnv({ path: ".env" });
 

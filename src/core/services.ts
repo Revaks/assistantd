@@ -105,7 +105,7 @@ export class ReminderService {
     return this.deps.store.getReminder(id);
   }
 
-  /** Лимит текста — из policy (default 4096, фикс P0-1 «500 вместо 4096»). */
+  /** Лимит текста — из policy (default 4096). */
   validateText(raw: unknown): string {
     if (typeof raw !== "string") throw new RpcError(RPC_CODES.INVALID_PARAMS, "text должен быть строкой");
     const text = raw.trim();
@@ -333,7 +333,7 @@ export interface TickResult {
 
 /**
  * Outbox-отправитель с экспоненциальным backoff 5с → 1ч, максимумом попыток
- * и обработкой 429 retry_after (фикс P0-3, спека §10.4).
+ * и обработкой 429 retry_after (спека §10.4).
  */
 export class OutboxSender {
   constructor(private readonly deps: OutboxSenderDeps) {}
@@ -466,7 +466,7 @@ export interface HousekeepingResult {
   processed_messages: number;
 }
 
-/**Retention-очистка (фикс P1-11): dead-строки outbox никогда не удаляются автоматически. */
+/** Retention-очистка: dead-строки outbox никогда не удаляются автоматически. */
 export class Housekeeping {
   constructor(
     private readonly deps: { store: Store; policy: () => PolicyConfig; clock: Clock; bus: EventBus },

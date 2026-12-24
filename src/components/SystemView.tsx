@@ -178,7 +178,7 @@ export function SystemView() {
 
       <Card
         title="Самопроверка ядра"
-        subtitle="тесты timeutil / напоминаний / outbox / JSON-RPC / аудита / policy — прямо в панели (фикс P1-13)"
+        subtitle="тесты timeutil / напоминаний / outbox / JSON-RPC / аудита / policy — прямо в панели"
         actions={
           <Btn size="sm" variant="primary" loading={Boolean(busy["selftest"])} onClick={() => void (daemon ? runSelftest() : act("selftest", "audit.list", { limit: 1 }).then(runSelftest))}>
             Прогнать
@@ -236,7 +236,7 @@ export function SystemView() {
         </div>
         <p className="mt-2 text-[11px] text-mist-500">
           «Прыжок часов» двигает pending-напоминания в прошлое: ядро обязано доставить их promptly с пометкой misfire, а не ждать прежнего сна.
-          Остановка выполняется в правильном порядке: тик-цикл → ожидание текущей итерации → аудит → закрытие хранилища (фикс P0-2).
+          Остановка выполняется в правильном порядке: тик-цикл → ожидание текущей итерации → аудит → закрытие хранилища.
         </p>
       </Card>
       )}

@@ -1,4 +1,6 @@
-# Запуск веб-стенда Этапа 1
+# Запуск assistantd: Python-демон и веб-панель
+
+Обзор проекта и что уже реализовано — [README.md](README.md). Здесь — подробные инструкции по запуску и настройке.
 
 `assistantd` — локальный автономный ассистент. Python-демон живёт в `src/assistantd/`, этот каталог — веб-панель и встроенное эталонное ядро на TypeScript для demo-режима (контракты Этапа 1 из плана `docs/superpowers/plans/2026-12-19-local-assistant-stage1.md`). Боевой режим панели — HTTP JSON-RPC Python-демона (`POST /rpc`); legacy Unix-сокет остаётся fallback.
 
