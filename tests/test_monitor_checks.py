@@ -460,14 +460,22 @@ async def test_redact_text_hides_secret_shapes():
     token = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
     assert redact_text(f"bad {token} here") == "bad *** here"
     assert redact_text("Authorization: Bearer abcdef") == "Authorization: ***"
+    assert redact_text("Authorization: Basic dXNlcjpwYXNz") == "Authorization: ***"
+    assert redact_text("http://user:pass@host/x?api_key=abc") == "http://***@host/x?api_key=***"
     assert redact_text("key " + "a" * 32) == "key ***"
     assert redact_text("plain text 42") == "plain text 42"
     assert redact_text("http://nas/health?api_key=abc123&x=1") == "http://nas/health?api_key=***&x=1"
     assert redact_text("password=hunter2 secret: zzz") == "password=*** secret: ***"
     assert redact_text('{"api_key": "abc"}') == '{"api_key": ***}'
-    assert redact_details({"url": "http://nas/x?token=abc", "password": "p",
-                           "nested": [{"api_key": "k"}], "n": 3}) == {
-        "url": "http://nas/x?token=***", "password": "***", "nested": [{"api_key": "***"}], "n": 3}
+    long_id = "my-very-long-monitor-identifier-1234"
+    long_path = "/var/backups/very-long-backup-name-1234567890.tar.zst"
+    long_unit = "very-long-service-unit-name-1234567890.service"
+    assert redact_details({"id": long_id, "path": long_path, "units": [long_unit],
+                           "url": "http://nas/x?token=abc", "password": "p",
+                           "nested": [{"api_key": "k"}], "note": "secret=zzz", "n": 3}) == {
+        "id": long_id, "path": long_path, "units": [long_unit],
+        "url": "http://nas/x?token=***", "password": "***", "nested": [{"api_key": "***"}],
+        "note": "secret=***", "n": 3}
 
 
 async def test_tcp_check_real_timeout(monkeypatch):

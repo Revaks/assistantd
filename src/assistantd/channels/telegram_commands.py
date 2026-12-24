@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
-from ..audit import AuditLogger
+from ..audit import AuditLogger, redact_text
 from ..manual_run import (
     KIND_JOB,
     KIND_SCRIPT,
@@ -78,8 +78,6 @@ class _Reaction:
         return cls(reply=pair[0], changed=pair[1])
 
 
-_AUDIT_SECRET = re.compile(r"(?:bot)?\d{6,}:[A-Za-z0-9_-]{20,}|Bearer\s+\S+|[A-Za-z0-9_-]{32,}")
-
 _HEAD = re.compile(r"(\S+)(?:\s+(.*))?", re.DOTALL)
 _REMIND = re.compile(r"(in|at)\s+(\S+)\s+(.+)", re.IGNORECASE | re.DOTALL)
 _PLAIN = ("status", "reminders", "monitors", "help")
@@ -122,8 +120,8 @@ def _action_for(kind: str) -> str:
 
 
 def _audit_safe(value: str) -> str:
-    """Секретоподобные подстроки (bot-токен, Bearer, длинные токены) в аудит не попадают."""
-    return _AUDIT_SECRET.sub("***", value)
+    """Секретоподобные подстроки (bot-токен, Bearer/Basic, key=value, длинные токены) в аудит не попадают."""
+    return redact_text(value)
 
 
 def _confirmation_args(confirmation: Confirmation) -> dict[str, Any]:

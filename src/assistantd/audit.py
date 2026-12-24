@@ -9,23 +9,44 @@ from typing import Any
 from .store.db import Database
 from .timeutil import format_utc, utc_now
 
-_SECRET_KEY = re.compile(r"token|password|passwd|secret|api[_-]?key", re.IGNORECASE)
-_SECRET_VALUE = re.compile(r"(?:bot)?\d{6,}:[A-Za-z0-9_-]{20,}|Bearer\s+\S+|[A-Za-z0-9_-]{32,}")
+_SECRET_KEY = re.compile(r"token|password|passwd|secret|api[_-]?key|authorization", re.IGNORECASE)
+_SECRET_BOT = re.compile(r"(?:bot)?\d{6,}:[A-Za-z0-9_-]{20,}")
+_SECRET_HEADER = re.compile(r"\b(?:Bearer|Basic)\s+\S+")
+_SECRET_VALUE = re.compile(r"(?:bot)?\d{6,}:[A-Za-z0-9_-]{20,}|(?:Bearer|Basic)\s+\S+|[A-Za-z0-9_-]{32,}")
 _SECRET_PAIR = re.compile(
     r"\b(api[_-]?key|access[_-]?token|token|password|passwd|secret|authorization)\b"
     r"([\"']?\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s&;,\"']+)",
     re.IGNORECASE)
+_URL_USERINFO = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+@)")
 REDACTED = "***"
 
 
+def _pair(match: re.Match[str]) -> str:
+    return match.group(1) + match.group(2) + REDACTED
+
+
+def _userinfo(match: re.Match[str]) -> str:
+    return match.group(1) + REDACTED + "@"
+
+
 def redact_text(text: str) -> str:
-    """Secret-looking substrings in free text (bot tokens, Bearer, long tokens, key=value) become `***`."""
+    """Secret-looking substrings in free text (bot tokens, Bearer/Basic, long tokens, key=value) become `***`."""
     text = _SECRET_VALUE.sub(REDACTED, text)
-    return _SECRET_PAIR.sub(lambda match: match.group(1) + match.group(2) + REDACTED, text)
+    text = _URL_USERINFO.sub(_userinfo, text)
+    return _SECRET_PAIR.sub(_pair, text)
+
+
+def _redact_structured_text(text: str) -> str:
+    # Structured values keep ordinary identifiers, paths and unit names; only unambiguous secret
+    # shapes are replaced (the 32+ token heuristic would corrupt a valid 32+ char monitor id/path).
+    text = _SECRET_BOT.sub(REDACTED, text)
+    text = _SECRET_HEADER.sub(REDACTED, text)
+    text = _URL_USERINFO.sub(_userinfo, text)
+    return _SECRET_PAIR.sub(_pair, text)
 
 
 def redact_details(value: Any) -> Any:
-    """Structured details for monitor state/events/views: secret keys and free-text secrets are redacted."""
+    """Structured details/config/views: secret keys, key=value/query secrets, headers and URL credentials are redacted."""
     if isinstance(value, dict):
         return {
             key: REDACTED if isinstance(key, str) and _SECRET_KEY.search(key) else redact_details(item)
@@ -34,7 +55,7 @@ def redact_details(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [redact_details(item) for item in value]
     if isinstance(value, str):
-        return redact_text(value)
+        return _redact_structured_text(value)
     return value
 
 

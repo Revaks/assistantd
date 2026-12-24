@@ -833,6 +833,116 @@ async def test_views_redact_legacy_unredacted_state(tmp_path):
     assert "hunter2" not in json.dumps(view, ensure_ascii=False)
 
 
+async def test_remove_readd_identical_config_discards_old_in_flight_result(tmp_path):
+    s = build(tmp_path, DISK)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def old_slow(monitor, context):
+        started.set()
+        await release.wait()
+        return CheckResult(WARN, 90.0, "old")
+
+    s.checker.set("disk-root", old_slow)
+    s.service.prepare(T0)
+    await s.service.fire_due(T0)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    reload_monitors(s, "monitors: []\n", T0)
+    reload_monitors(s, DISK, T0)
+    s.checker.set("disk-root", CheckResult(OK, 50.0, "new"))
+    await s.service.fire_due(T0)
+    for _ in range(100):
+        if state_repo(s).get("disk-root") is not None:
+            break
+        await asyncio.sleep(0.01)
+    release.set()
+    await s.service.wait_idle()
+    state = state_repo(s).get("disk-root")
+    assert state.status == OK and state.value == 50.0
+    assert [(row[3]["state"], row[3]["summary"]) for row in events(s)] == [(OK, "new")]
+
+
+async def test_config_a_b_a_discards_stale_in_flight_result(tmp_path):
+    s = build(tmp_path, DISK)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def old_slow(monitor, context):
+        started.set()
+        await release.wait()
+        return CheckResult(WARN, 90.0, "old")
+
+    s.checker.set("disk-root", old_slow)
+    s.service.prepare(T0)
+    await s.service.fire_due(T0)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    reload_monitors(s, DISK.replace("{warn: 85, crit: 95}", "{warn: 50, crit: 60}"), T0)
+    reload_monitors(s, DISK, T0)
+    s.checker.set("disk-root", CheckResult(OK, 50.0, "new"))
+    await s.service.fire_due(T0 + timedelta(seconds=60))
+    for _ in range(100):
+        if state_repo(s).get("disk-root") is not None:
+            break
+        await asyncio.sleep(0.01)
+    release.set()
+    await s.service.wait_idle()
+    state = state_repo(s).get("disk-root")
+    assert state.status == OK and state.value == 50.0
+    assert [(row[3]["state"], row[3]["summary"]) for row in events(s)] == [(OK, "new")]
+
+
+async def test_stop_cancels_stubborn_checks_with_a_bounded_wait(tmp_path):
+    s = build(tmp_path, DISK)
+    started = asyncio.Event()
+
+    async def stubborn(monitor, context):
+        started.set()
+        while True:
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                await asyncio.sleep(5)
+
+    s.checker.set("disk-root", stubborn)
+    s.service.prepare(T0)
+    await s.service.fire_due(T0)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    began = time.monotonic()
+    await asyncio.wait_for(s.service.stop(), 3.0)
+    assert time.monotonic() - began < 2.0
+    for task in s.service.running_tasks():
+        task.cancel()
+    await asyncio.gather(*s.service.running_tasks(), return_exceptions=True)
+    assert state_repo(s).get("disk-root") is None and events(s) == []
+
+
+async def test_long_valid_monitor_id_and_structured_fields_are_not_redacted(tmp_path):
+    long_id = "my-very-long-monitor-identifier-1234"
+    long_path = "/var/backups/very-long-backup-name-1234567890.tar.zst"
+    long_unit = "very-long-service-unit-name-1234567890.service"
+    yaml = f"""monitors:
+  - id: {long_id}
+    type: file_age
+    params: {{path: "{long_path}"}}
+    thresholds: {{warn: 26h, crit: 50h}}
+"""
+    s = build(tmp_path, yaml)
+    s.checker.set(long_id, CheckResult(
+        OK, 10.0, f"{long_path}: возраст 10 с", {"path": long_path, "units": [long_unit]}))
+    s.service.prepare(T0)
+    await fire(s, T0)
+    view = s.service.get_view(long_id)
+    assert view["id"] == long_id and view["type"] == "file_age"
+    assert view["params"]["path"] == long_path
+    assert view["details"] == {"path": long_path, "units": [long_unit]}
+    state = state_repo(s).get(long_id)
+    assert state.details == {"path": long_path, "units": [long_unit]}
+    event = events(s)[0][3]
+    assert event["monitor_id"] == long_id and event["details"] == state.details
+    assert json.loads(s.meta.get(MONITOR_TYPES_KEY)) == {long_id: "file_age"}
+    assert long_id in messages(s)[0][1]["text"]
+
+
 # --- views -----------------------------------------------------------------
 
 

@@ -648,6 +648,21 @@ async def test_command_with_a_secret_like_argument_runs_exactly_and_is_redacted_
     assert all(secret not in row[0] for row in rest)
 
 
+async def test_key_value_secrets_in_manual_audit_are_redacted(tmp_path):
+    s = build(tmp_path, shell_enabled=True)
+    command = "echo api_key=abc123 password=short Authorization: Basic dXNlcjpwYXNz"
+    assert await send(s, 1, f"/sh {command}") is True
+    assert last_args(s) == {"command": "echo api_key=*** password=*** Authorization: ***"}
+    assert "abc123" not in json.dumps(last_args(s)) and "short" not in json.dumps(last_args(s))
+    assert "dXNlcjpwYXNz" not in json.dumps(last_args(s))
+    assert s.confirmations.get(1).payload["command"] == command
+
+    s2 = build(tmp_path / "run")
+    assert await send(s2, 1, "/run backup api_key=abc123 password=short") is True
+    assert last_args(s2) == {"script": "backup", "args": ["api_key=***", "password=***"]}
+    assert "abc123" not in json.dumps(last_args(s2)) and "short" not in json.dumps(last_args(s2))
+
+
 def test_recover_confirmations_expires_overdue_and_interrupted_rows(tmp_path):
     s = build(tmp_path, manual=False)
     confirmations, outbox, audit = s.confirmations, s.outbox, s.audit

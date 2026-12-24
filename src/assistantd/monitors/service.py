@@ -172,8 +172,8 @@ class MonitorService(DueHandler):
         try:
             result = await self._run(monitor, now)
             current = self._config.get(monitor.id)
-            if current is None or current != monitor:
-                return                                  # removed or changed while the check was in flight
+            if current is None or current != monitor or self._in_flight.get(monitor.id) is not token:
+                return                                  # removed/changed/re-added while the check was in flight
             if await self._apply(monitor, result, now):
                 self._on_outbox()
         except asyncio.CancelledError:
@@ -195,25 +195,23 @@ class MonitorService(DueHandler):
         return list(self._tasks)
 
     async def stop(self, timeout: float | None = None) -> None:
-        """Wait up to `timeout` for checks in flight, then cancel the rest and wait for cleanup."""
+        """Wait up to `timeout` for checks in flight, then cancel the rest and wait boundedly."""
         tasks = list(self._tasks)
         if not tasks:
             return
         if timeout is not None and timeout > 0:
             _done, pending = await asyncio.wait(tasks, timeout=timeout)
-            for task in pending:
-                task.cancel()
-            if pending:
-                _done, stubborn = await asyncio.wait(pending, timeout=1.0)
-                if stubborn:
-                    log.error("assistantd: a monitor check did not stop after its cancellation")
-                for task in pending:
-                    if task.done() and not task.cancelled():
-                        task.exception()
         else:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            pending = set(tasks)
+        for task in pending:
+            task.cancel()
+        if pending:
+            _done, stubborn = await asyncio.wait(pending, timeout=1.0)
+            if stubborn:
+                log.error("assistantd: a monitor check did not stop after its cancellation")
+            for task in pending:
+                if task.done() and not task.cancelled():
+                    task.exception()
         self._in_flight.clear()
 
     async def _run(self, monitor: MonitorConfig, now: datetime) -> CheckResult:
