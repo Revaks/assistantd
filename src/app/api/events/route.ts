@@ -6,9 +6,8 @@ import type { EngineEvent } from "@/core/bus";
 export const dynamic = "force-dynamic";
 
 /**
- * Поток событий ядра (SSE). Замена фоновому poll'ю из прежней панели:
- * обновления приходят сами, а клики пользователя не конкурируют с опросом
- * (фикс P0-6 во второй части — очередь действий на клиенте).
+ * Поток событий ядра (SSE): обновления приходят сами, а клики пользователя
+ * не конкурируют с опросом (очередь действий на клиенте).
  */
 export async function GET(request: Request): Promise<Response> {
   if (!isPanelPeerAllowed(requestPeerIp(request))) {

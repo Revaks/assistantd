@@ -5,7 +5,7 @@ export const dynamic = "force-dynamic";
 
 /**
  * Health-check панели. Намеренно не бросает исключение и не требует БД:
- * ядро стенда умеет работать в памяти (фикс P0-5).
+ * ядро стенда умеет работать в памяти.
  */
 export async function GET(): Promise<Response> {
   const base = {

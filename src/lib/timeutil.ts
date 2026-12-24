@@ -113,8 +113,8 @@ export type ReminderDueInput = {
 };
 
 /**
- * Ровно одно из полей `at` / `in`. Правило валидации одно на оба поля
- * (фикс замечания P1-10): `due_at >= now`. Поэтому `in: "0s"` разрешён
+ * Ровно одно из полей `at` / `in`. Правило валидации одно на оба поля:
+ * `due_at >= now`. Поэтому `in: "0s"` разрешён
  * (срабатывает немедленно), а прошедший `at` отклоняется.
  */
 export function parseReminderDue(input: ReminderDueInput): Date {

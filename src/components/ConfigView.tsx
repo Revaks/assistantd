@@ -191,7 +191,7 @@ export function ConfigView() {
         </div>
       </Card>
 
-      <Card title="Сессия и буфер уведомлений" subtitle="cookie assistant-preview валидируется как UUID (фикс P1-12)">
+      <Card title="Сессия и буфер уведомлений" subtitle="cookie assistant-preview валидируется как UUID">
         {!policy ? (
           daemon ? (
             <EmptyState

@@ -1,7 +1,7 @@
 /**
  * JSON-RPC 2.0 (спека §10, план Tasks 8–9).
  *
- * Фикс замечания P0-1: разные классы ошибок получают разные коды,
+ * Разные классы ошибок получают разные коды,
  * а не единый -32602.
  */
 import { TimeError } from "./timeutil";
@@ -98,7 +98,7 @@ export function isSecretKey(key: string): boolean {
   return SECRET_KEY_RE.test(key);
 }
 
-/** Реакция на замечание P1-12 / требование спеки §11.2: секреты не попадают в аудит и логи. */
+/** Требование спеки §11.2: секреты не попадают в аудит и логи. */
 export function redactArgs<T>(value: T, depth = 0): unknown {
   if (depth > 6) return REDACTED;
   if (value === null || value === undefined) return value;

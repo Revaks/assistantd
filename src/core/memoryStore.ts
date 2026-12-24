@@ -26,7 +26,7 @@ import type {
 
 /**
  * Референсное хранилище «память»: используется, когда PostgreSQL не настроен
- * (фикс P0-5 — панель обязана стартовать без БД) и для selftest'ов.
+ * (панель обязана стартовать без БД) и для selftest'ов.
  */
 export class MemoryStore implements Store {
   readonly kind = "memory" as const;

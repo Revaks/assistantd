@@ -1,5 +1,5 @@
 {
-  "name": "nextjs-postgresql-template",
+  "name": "assistantd",
   "private": true,
   "scripts": {
     "dev": "node server.mjs",

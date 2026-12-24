@@ -124,7 +124,7 @@ function makeHarness(policy: PolicyConfig = structuredClone(DEFAULT_POLICY)) {
 const INPROC: RpcContext = { transport: "inproc", actor: "selftest", actorId: null, remote: false };
 
 /**
- * Встроенная проверка ядра (фикс P1-13): прогоняется прямо в панели, без
+ * Встроенная проверка ядра: прогоняется прямо в панели, без
  * внешнего тест-раннера. Каждый кейс — изолированный harness на фиксированных часах.
  */
 export interface SelftestCaseDef {
@@ -169,7 +169,7 @@ define("timeutil", "ISO 8601 offset и миллисекунды", () => {
   return "2026-12-19T09:00:00.123Z";
 });
 
-define("timeutil", "ровно одно из at/in (P1-10: единое правило)", async () => {
+define("timeutil", "ровно одно из at/in (единое правило)", async () => {
   const now = new Date(Date.UTC(2026, 11, 19, 9, 0, 0));
   assertEqual(parseReminderDue({ in: "30m", now }).getTime(), now.getTime() + 30 * 60_000, "in=30m");
   await assertRejects(

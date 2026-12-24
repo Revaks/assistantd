@@ -372,7 +372,7 @@ export class Engine {
   }
 
   /**
-   * Остановка в правильном порядке (фикс P0-2): сначала прекращаем тики и
+   * Остановка в правильном порядке: сначала прекращаем тики и
    * дожидаемся текущей итерации, потом закрываем хранилище.
    */
   async shutdown(opts: { reason?: string } = {}): Promise<{ clean: boolean; waitedMs: number }> {
@@ -453,7 +453,7 @@ export class Engine {
     if (counts.total > 0) return;
     const base = this.clock.now().getTime();
     const seed: Array<[string, number]> = [
-      ["Обновить docs/NEXT_STEPS.md", -180_000],
+      ["Проверить статус проекта в README.md", -180_000],
       ["Размяться и налить воды", 25_000],
       ["Проверить свободное место на разделе /", 150_000],
     ];
