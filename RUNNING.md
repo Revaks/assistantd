@@ -42,7 +42,7 @@ npm test        # Vitest: 22 selftest-кейса, HTTP API /api/rpc, policy, р�
 
 `ASSISTANTD_RPC_URL` — адрес HTTP-сервера Python-демона (`network.http` в его `policy.yaml`: `enabled: true`, `bind: 127.0.0.1`, порт, `allowed_cidrs: ["127.0.0.1/32"]`, `token_file: secrets/api_token`). Панель добавляет к базовому URL путь `/rpc` (`POST /rpc`, заголовок `Authorization: Bearer <ASSISTANTD_RPC_TOKEN>`); полный URL с `/rpc` тоже принимается. Токен читается из `token_file` демона и задаётся на сервере панели — в браузер он не попадает.
 
-В режиме демона панель проксирует в Python-демон методы `reminders.add|list|done|snooze|cancel`, `system.status`, `doctor`, `config.reload`. Параметры и ответы адаптируются: `reminders.list` принимает `status` (кроме `all`), `limit` и `search` применяются на стороне панели; `after` → `in` (и для `reminders.snooze` тоже); `id`/`minutes` приводятся к целым, как во встроенном ядре; `at` в прошлом отклоняется (паритет с ядром; часы панели и демона предполагаются синхронными — одна машина); ответы `reminders.add`/`reminders.list` переводятся в `dueAt`/`createdBy`/`snoozeCount` (`done`/`snooze`/`cancel` возвращают `{ok: true}` как есть), `doctor` `{checks: [...]}` → массив, `system.status` → снимок панели, `config.reload` → `{reloaded, config_hash, hash}`. Ошибки Python `-32002`/`-32003` (invalid state / config) сохраняют код и получают в панели подписи `INVALID_STATE`/`CONFIG_ERROR`. Остальные методы стенда (`outbox.list`, `outbox.retry`, `audit.list`, `config.get/apply`, `system.methods/paths/probe/fault/simulate/alert/shutdown/api_token`, `housekeeping.run`, `events.list`) Python-демон пока не предоставляет — панель отвечает `-32601` с явным текстом. `system.selftest` выполняется локально (проверка TS-ядра панели). SSE-событий от Python-демона нет, поэтому в режиме демона панель опрашивает статус и списки каждые 5 с.
+В режиме демона панель проксирует в Python-демон методы `reminders.add|list|done|snooze|cancel`, `system.status`, `doctor`, `config.reload`. Параметры и ответы адаптируются: `reminders.list` принимает `status` (кроме `all`), `limit` и `search` применяются на стороне панели; `after` → `in` (и для `reminders.snooze` тоже); `id`/`minutes` приводятся к целым, как во встроенном ядре; `at` в прошлом отклоняется (паритет с ядром; часы панели и демона предполагаются синхронными — одна машина); ответы `reminders.add`/`reminders.list` переводятся в `dueAt`/`createdBy`/`snoozeCount` (`done`/`snooze`/`cancel` возвращают `{ok: true}` как есть), `doctor` `{checks: [...]}` → массив, `system.status` → снимок панели, `config.reload` → `{reloaded, config_hash, hash}`. Ошибки Python `-32002`/`-32003` (invalid state / config) сохраняют код и получают в панели подписи `INVALID_STATE`/`CONFIG_ERROR`. Методы мониторов `monitors.list|get` доступны в API демона, но веб-панель их пока не использует. Остальные методы стенда (`outbox.list`, `outbox.retry`, `audit.list`, `config.get/apply`, `system.methods/paths/probe/fault/simulate/alert/shutdown/api_token`, `housekeeping.run`, `events.list`) Python-демон пока не предоставляет — панель отвечает `-32601` с явным текстом. `system.selftest` выполняется локально (проверка TS-ядра панели). SSE-событий от Python-демона нет, поэтому в режиме демона панель опрашивает статус и списки каждые 5 с.
 
 В режиме демона проверка `ASSISTANTD_WEB_TOKEN` fail-closed: если переменная не задана или короче 32 символов, POST-вызовы панели (`/api/control`) отклоняются, а `GET /api/control` и SSR-загрузка страницы отдают только транспортные метаданные (`mode`, транспорт, URL/сокет) без данных демона — состояние, счётчики и config hash приходят лишь после ввода токена (панель передаёт его заголовком `x-assistantd-token`). Встроенное хранилище в этом режиме (память процесса) держит только policy и аудит HTTP-панели; список напоминаний в SSR-загрузке пуст — клиент получает его после ввода токена веб-панели.
 
@@ -91,7 +91,7 @@ ln -sf "$PWD/.venv/bin/assistantd" ~/.local/bin/assistantd   # туда смот
 
 Пути (XDG):
 
-* конфиг: `$XDG_CONFIG_HOME/assistantd/` (по умолчанию `~/.config/assistantd/`): `policy.yaml`; токены — `secrets/api_token` и `secrets/telegram_token`, оба 0600;
+* конфиг: `$XDG_CONFIG_HOME/assistantd/` (по умолчанию `~/.config/assistantd/`): `policy.yaml`, `monitors.yaml` (необязателен; без него мониторов нет); токены — `secrets/api_token` и `secrets/telegram_token`, оба 0600;
 * данные: `$XDG_DATA_HOME/assistantd/state.db` (каталог 0700, файл 0600);
 * сокет: `$XDG_RUNTIME_DIR/assistantd/control.sock` (каталог 0700, сокет 0600, подключаться может только тот же UID).
 
@@ -123,16 +123,66 @@ CLI (`assistant`) говорит с демоном через сокет; код
 .venv/bin/assistant reminders done 3
 .venv/bin/assistant reminders snooze 3 10
 .venv/bin/assistant reminders cancel 3
+.venv/bin/assistant monitors
 .venv/bin/assistant reload
 .venv/bin/assistant doctor
 ```
 
-Ручное управление из Telegram (спека §10.2, уровни 2–3; секция `telegram.manual` в `policy.yaml`):
+Telegram-команды состояния: `/status`, `/reminders`, `/monitors` (список мониторов и их статусов), `/help`. Ручное управление из Telegram (спека §10.2, уровни 2–3; секция `telegram.manual` в `policy.yaml`):
 
 * `/run <имя> [аргументы…]` — запуск allowlist-скрипта из `policy.scripts` (скрипты приоритетнее jobs; аргументы разбираются `shlex.split(posix=True)` без shell, ≤ 32 аргументов по 4096 символов); `/sh <команда>` — произвольная shell-команда, только при `telegram.manual.shell.enabled: true` (по умолчанию выключена: `timeout: 60s`, `max_output: 4096`).
 * По умолчанию (`telegram.manual.confirm: true`) обе команды требуют подтверждения inline-кнопками «✅ Выполнить» / «❌ Отмена» (`manual:approve:<id>` / `manual:deny:<id>`, срок `defaults.confirmation_timeout` = 10m); кнопка принимается только тем же `user_id` в том же личном чате, повторный клик/approve после истечения не запускают команду повторно. `confirm: false` запускает сразу (всё равно с аудитом `requested`).
 * Исполнение — от пользователя, без sudo: `systemd-run --user --quiet --pipe --wait --collect --unit=assistantd-manual-<id>` с `NoNewPrivileges=yes`, `PrivateTmp=yes`, `RuntimeMaxSec=<N>s` (для `/run` — плюс `ProtectSystem=strict`, `ReadWritePaths`, `MemoryMax`, `CPUQuota` из песочницы скрипта; для `/sh` — без `ProtectSystem`, рабочий каталог — домашний). Имя юнита сохраняется в payload подтверждения; при таймауте, отмене, остановке демона и стартовой сверке после его падения юнит останавливается (`systemctl --user kill --signal=SIGKILL` + `stop`). Аргументы и текст команды идут после `--`; вывод каждого потока сохраняется хвостом (`/sh` — до `max_output` байт, `/run` — до `defaults.step_max_output_bytes`) и приходит в чат с пометкой об обрезке.
 * `defaults.dry_run: true` блокирует `/run` и `/sh` (аудит `denied`, detail `dry_run`); не больше 8 ожидающих подтверждений на пользователя и не больше 4 одновременно исполняемых ручных команд. Аудит: `manual.run_script`, `manual.run_job`, `manual.shell` с `actor = user`/`actor_id` = Telegram user_id; аргументы/команда — с редакцией секретов (`***`), сам payload подтверждения в БД — точный. При старте просроченные `pending` и незавершённые `approved` подтверждения переводятся в `expired` (сообщение «исполнение прервано рестартом, результат неизвестен») и не перезапускаются; просроченные подтверждения гасятся watchdog-циклом.
+
+## Мониторинг (monitors.yaml)
+
+Файл `monitors.yaml` лежит рядом с `policy.yaml`; если его нет — мониторов нет. Каждый монитор проверяется по расписанию в общем планировщике (проверки идут параллельно, не более 8 одновременно); изменения подхватываются `config.reload` / `SIGHUP` и через API/CLI `reload`.
+
+Общие поля монитора:
+
+| поле | по умолчанию | смысл |
+|------|--------------|-------|
+| `id` | — | `^[a-z][a-z0-9_-]{1,63}$`, уникален |
+| `type` | — | один из 13 типов ниже |
+| `params` | — | параметры типа (лишние поля запрещены) |
+| `thresholds` | — | `{warn, crit}` для числовых типов (для `file_age` — длительности `26h`, `50h`) |
+| `interval` | `defaults.monitor_interval` (`60s`) | период проверки |
+| `timeout` | `defaults.monitor_timeout` (`5s`) | таймаут одной проверки (команда/HTTP-запрос/вся проверка) |
+| `debounce` | `0s` | сколько целевой уровень должен держаться до перехода |
+| `hysteresis` | `0` | зона возврата из `warn`/`crit` (в единицах значения; для `file_age` — секунды) |
+| `repeat_every` | `defaults.monitor_repeat_every` (`6h`) | повтор алерта, пока статус `warn|crit|unknown`; `0s` — без повторов |
+| `alert` | `true` | `false` — переходы пишутся в события, но встроенные уведомления не отправляются |
+
+Типы проверок:
+
+| type | params | значение | thresholds |
+|------|--------|----------|------------|
+| `disk_usage` | `path` | % занято (`used/total`) | `warn ≤ crit` |
+| `memory` | `kind: used_percent \| swap_used_percent` | % | `warn ≤ crit` |
+| `load` | `period: 1m \| 5m \| 15m` (1m) | load average | `warn ≤ crit` |
+| `temperature` | `chip?`, `sensor?` | максимум °C по подходящим сенсорам | `warn ≤ crit` |
+| `systemd_failed` | `scope: system \| user` (`system`) | число упавших сервисов, список в `details.units` | `warn ≤ crit` |
+| `service_active` | `unit`, `scope` | `ok` если `active`, иначе `crit` | не используются |
+| `journal_errors` | `unit?`, `scope`, `window` (5m), `priority` (`err`) | число записей priority ≤ указанного за окно | `warn ≤ crit` |
+| `http_check` | `url`, `expected_status` (200) | `ok` если код совпал, иначе `crit`; `latency_ms` в details | не используются |
+| `tcp_check` | `host`, `port` | `ok` если TCP-соединение установлено, иначе `crit` | не используются |
+| `battery` | — | заряд % | `warn ≥ crit` |
+| `file_age` | `path` | секунды с `mtime`; отсутствие файла → `crit`, `details.error = "missing"` | `warn ≤ crit`, длительности |
+| `tailscale_status` | `required_peers?: [имя или IP]` | `ok` если `BackendState = Running` и все пиры `Online`; иначе `crit`; в details `backend_state`, `offline_peers` | не используются |
+| `ping_check` | `host`, `count?` (1), `timeout?` (2s) | `ok` если ≥ 1 ICMP-ответ; `latency_ms` в details | не используются |
+
+Поведение:
+
+- **Пороги и гистерезис**: для higher_is_worse `warn ≤ crit`, для `battery` `warn ≥ crit`; при равенстве порогов `warn` недостижим (сразу `crit`). Из `ok`/`unknown` уровни считаются по обычным порогам; из `warn`/`crit` — с гистерезисом: например, для диска `hysteresis: 2` при `crit: 95` остаёмся в `crit`, пока значение ≥ 93, затем `warn`, пока значение > 83, и только ≤ 83 возвращаемся в `ok`.
+- **Дебаунс**: если целевой уровень отличается от текущего (в том числе когда текущий `unknown`), при `debounce > 0` хранятся `pending_status`/`pending_since`; переход происходит, только если цель не менялась `debounce`. Кандидат хранится в `monitor_state` и переживает рестарт; ошибка проверки кандидата сбрасывает.
+- **Ошибки**: исключение или таймаут → `error`: `consecutive_errors += 1`, `last_error`; после `defaults.monitor_max_consecutive_errors` (3) ошибок подряд и статусе не `unknown` — переход в `unknown` (событие + критический алерт). Успешная проверка обнуляет счётчик и возвращает из `unknown`.
+- **События и алерты**: переход пишет `monitor.state_changed` в `events` (`{monitor_id, previous_state, state, value, summary, details, ts}`) и в той же транзакции ставит уведомление в outbox: `warn → warning`, `crit|unknown → critical`, `ok → info` («восстановлено»); текст содержит id, состояние, summary и значение. Пока статус `warn|crit|unknown`, уведомление повторяется каждые `repeat_every` (`last_notified_at`, `last_notified_level` в `monitor_state`). Если включённых каналов нет, событие пишется, состояние обновляется, но уведомление не создаётся.
+- **Старт и reload**: при старте все мониторы проверяются сразу (кандидаты дебаунса восстанавливаются из БД). Мониторы с тем же `id` и `type` сохраняют состояние и расписание; новый `id` или изменённый `type` начинают с чистого состояния (аудит `monitor.reset`); удалённые удаляются из `monitor_state` (аудит `monitor.removed`), история `events` остаётся до retention.
+- **Сеть/система**: `tailscale_status` запускает `network.tailscale.bin status --json` (по умолчанию `tailscale`), без shell; ненулевой код/невалидный JSON → `error` → `unknown`, состояния `Stopped`/`NeedsLogin`/`NeedsMachineAuth` → `crit`; имена пиров сравниваются точно с `HostName`, `DNSName` без завершающей точки или tailnet IP. `ping_check` запускает `ping -n -c <count> -W <секунды> -- <host>`; если сокет недоступен по правам — `error` → `unknown` с подсказкой в `details.hint` использовать `tcp_check`. `journal_errors` с системным scope требует доступа к journald (группа `systemd-journal`/`adm`), `temperature`/`battery` — доступа к сенсорам; при отсутствии доступа срабатывает общее правило ошибок → `unknown`.
+- **Просмотр**: `assistant monitors` (строки `id [status] value=… error=…`), RPC `monitors.list` / `monitors.get {id}`, Telegram `/monitors`. `system.status` считает `active_alerts` как число мониторов в `warn|crit|unknown`.
+- **Doctor**: если в `monitors.yaml` есть `journal_errors`, `temperature`/`battery`, `ping_check`, `tailscale_status`, к обычным проверкам добавляются `journal` (доступ к journalctl), `sensors` (сенсоры температуры/батареи), `ping` (запуск ping на loopback) и `tailscale` (CLI и `BackendState`). Секреты в деталях редактируются.
+- **Зависимости**: `psutil` и `httpx` входят в зависимости пакета; `journalctl`, `ping` и `tailscale` вызываются без shell из `PATH` (для tailscale путь настраивается `network.tailscale.bin`).
 
 ## Чего здесь сознательно нет
 

@@ -69,6 +69,7 @@ def _parser() -> argparse.ArgumentParser:
     snooze = sub.add_parser("snooze")
     snooze.add_argument("id", type=int)
     snooze.add_argument("minutes", type=int)
+    commands.add_parser("monitors", help="show monitor states")
     commands.add_parser("reload", help="reload the configuration")
     commands.add_parser("doctor", help="check every part of the daemon")
     return parser
@@ -114,6 +115,21 @@ def _reminders(args: argparse.Namespace, client: Any) -> int:
     return 0
 
 
+def _monitors(client: Any) -> int:
+    monitors = client.call("monitors.list")
+    if not monitors:
+        print("no monitors")
+        return 0
+    for item in monitors:
+        line = f"{item.get('id', '?')} [{item.get('status', 'unknown')}]"
+        if item.get("value") is not None:
+            line += f" value={item['value']}"
+        if item.get("last_error"):
+            line += f" error={item['last_error']}"
+        print(line)
+    return 0
+
+
 def _doctor(client: Any) -> int:
     checks = client.call("doctor").get("checks", [])
     for check in checks:
@@ -138,6 +154,8 @@ def main(argv: list[str] | None = None, *, client_factory: Any = None) -> int:
             return _remind(args, client)
         if args.command == "reminders":
             return _reminders(args, client)
+        if args.command == "monitors":
+            return _monitors(client)
         if args.command == "reload":
             print(client.call("config.reload").get("config_hash", ""))
             return 0

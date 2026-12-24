@@ -1,6 +1,7 @@
-"""policy.yaml and secret files: loading, validation, reload (spec §5.1–§5.2)."""
+"""policy.yaml, monitors.yaml and secret files: loading, validation, reload (spec §5.1–§5.3)."""
 
 import hashlib
+import json
 import os
 import stat
 from collections.abc import Callable
@@ -13,8 +14,10 @@ from pydantic import ValidationError
 
 from ..timeutil import utc_now
 from .models import PolicyConfig
+from .monitors import MonitorConfig, MonitorsDocument
 
 POLICY_FILE = "policy.yaml"
+MONITORS_FILE = "monitors.yaml"
 TELEGRAM_TOKEN_FILE = "secrets/telegram_token"
 MIN_API_TOKEN_BYTES = 32
 # Raised by the OS and by Python's own converters when configuration input is unusable
@@ -40,6 +43,7 @@ class ConfigSnapshot:
     # repr=False keeps the tokens out of anything that logs or stringifies a snapshot.
     api_token: str | None = field(repr=False)
     telegram_token: str | None = field(repr=False)
+    monitors: tuple[MonitorConfig, ...] = ()
 
 
 class ConfigLoader:
@@ -72,16 +76,18 @@ class ConfigLoader:
         return snapshot
 
     def _build(self) -> ConfigSnapshot:
-        document = _read_document(self._config_dir)
+        document = _read_document(self._config_dir, POLICY_FILE)
         policy = _parse_policy(document)
+        monitors = _parse_monitors(_read_document(self._config_dir, MONITORS_FILE))
         api_token, telegram_token = _validate_policy(policy, self._config_dir)
         return ConfigSnapshot(
             config_dir=self._config_dir,
             policy=policy,
-            config_hash=hashlib.sha256(policy.model_dump_json().encode()).hexdigest(),
+            config_hash=_config_hash(policy, monitors),
             loaded_at=self._clock(),
             api_token=api_token,
             telegram_token=telegram_token,
+            monitors=monitors,
         )
 
 
@@ -106,31 +112,31 @@ class _StrictLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def _read_document(config_dir: Path) -> dict:
-    path = config_dir / POLICY_FILE
+def _read_document(config_dir: Path, filename: str) -> dict:
+    path = config_dir / filename
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
     except UnicodeDecodeError:
-        raise ConfigError([f"{POLICY_FILE}: not valid UTF-8 text"]) from None
+        raise ConfigError([f"{filename}: not valid UTF-8 text"]) from None
     except OSError as exc:
-        raise ConfigError([f"{POLICY_FILE}: cannot be read ({exc.strerror})"]) from None
+        raise ConfigError([f"{filename}: cannot be read ({exc.strerror})"]) from None
     try:
         document = yaml.load(text, Loader=_StrictLoader)
     except yaml.YAMLError as exc:
-        raise ConfigError([_yaml_error(exc)]) from None
+        raise ConfigError([_yaml_error(exc, filename)]) from None
     if document is None:
         return {}
     if not isinstance(document, dict):
-        raise ConfigError([f"{POLICY_FILE}: the document must be a mapping of sections"])
+        raise ConfigError([f"{filename}: the document must be a mapping of sections"])
     return document
 
 
-def _yaml_error(exc: yaml.YAMLError) -> str:
+def _yaml_error(exc: yaml.YAMLError, filename: str = POLICY_FILE) -> str:
     # Only the parser's own wording and position: str(exc) would quote the offending line.
     mark = getattr(exc, "context_mark", None) or getattr(exc, "problem_mark", None)
-    where = f"{POLICY_FILE}:{mark.line + 1}:{mark.column + 1}" if mark else POLICY_FILE
+    where = f"{filename}:{mark.line + 1}:{mark.column + 1}" if mark else filename
     problem = getattr(exc, "problem", None) or getattr(exc, "reason", None) or "invalid YAML"
     return f"{where}: {problem}"
 
@@ -142,6 +148,28 @@ def _parse_policy(document: dict) -> PolicyConfig:
         raise ConfigError([
             f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()
         ]) from None
+
+
+def _parse_monitors(document: dict) -> tuple[MonitorConfig, ...]:
+    try:
+        parsed = MonitorsDocument.model_validate(document)
+    except ValidationError as exc:
+        raise ConfigError([
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()
+        ]) from None
+    seen: set[str] = set()
+    for index, monitor in enumerate(parsed.monitors):
+        if monitor.id in seen:
+            raise ConfigError([f"monitors.{index}.id: duplicate monitor id '{monitor.id}'"])
+        seen.add(monitor.id)
+    return tuple(parsed.monitors)
+
+
+def _config_hash(policy: PolicyConfig, monitors: tuple[MonitorConfig, ...]) -> str:
+    monitor_part = json.dumps(
+        sorted((monitor.model_dump(mode="json") for monitor in monitors), key=lambda item: item["id"]),
+        sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(f"{policy.model_dump_json()}|{monitor_part}".encode()).hexdigest()
 
 
 def _validate_policy(policy: PolicyConfig, config_dir: Path) -> tuple[str | None, str | None]:

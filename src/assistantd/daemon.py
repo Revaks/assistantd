@@ -3,6 +3,7 @@
 import asyncio
 import fcntl
 import hashlib
+import json
 import logging
 import os
 import shutil
@@ -15,7 +16,8 @@ from typing import Any
 
 from . import __version__
 from .api import Api
-from .audit import AuditLogger
+from .audit import AuditLogger, redact_text
+from .bus import EventBus
 from .channels.base import OutboxTransport
 from .channels.desktop import DesktopChannel
 from .channels.http_server import CURRENT_SERVER, HttpRpcServer
@@ -30,6 +32,8 @@ from .channels.unix_server import UnixRpcServer
 from .config.loader import ConfigError, ConfigLoader, ConfigSnapshot
 from .housekeeping import Housekeeping
 from .logging_setup import configure_logging
+from .monitors import checks as monitor_checks
+from .monitors.service import MonitorService
 from .outbox_sender import OutboxSender
 from .paths import DataPaths
 from .reminders import ReminderService
@@ -61,6 +65,10 @@ Check = dict[str, Any]
 
 def _check(name: str, ok: bool, detail: str) -> Check:
     return {"name": name, "ok": bool(ok), "detail": detail}
+
+
+def _error_text(exc: BaseException) -> str:
+    return redact_text(f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
 
 
 def _script_ok(path: Path) -> bool:
@@ -112,6 +120,8 @@ class Daemon:
         self._processed_repo: ProcessedRepo | None = None
         self._outbox_repo: OutboxRepo | None = None
         self._reminders: ReminderService | None = None
+        self._monitors: MonitorService | None = None
+        self._bus: EventBus | None = None
         self._outbox_sender: OutboxSender | None = None
         self._scheduler: Scheduler | None = None
         self._desktop: DesktopChannel | None = None
@@ -241,6 +251,12 @@ class Daemon:
             desktop_enabled=lambda: self._desktop_enabled,
             telegram_enabled=lambda: self._telegram_on(),
             audit=self._audit, on_change=self._wake_scheduler, on_outbox=self._wake_outbox)
+        self._bus = EventBus()
+        self._monitors = MonitorService(
+            db=self._db, snapshot=self._snapshot, outbox=self._outbox_repo, audit=self._audit, meta=self._meta,
+            desktop_enabled=lambda: self._desktop_enabled,
+            telegram_enabled=lambda: self._telegram_on(),
+            on_outbox=self._wake_outbox, bus=self._bus)
 
     async def _reconcile(self, now: datetime, was_unclean: bool) -> None:
         interrupted = self._interrupt_unfinished(now)
@@ -261,6 +277,7 @@ class Daemon:
                 outbox=self._outbox_repo, now=now)
         if recovered["expired"] or recovered["interrupted"]:
             self._wake_outbox()
+        self._monitors.prepare(now)
 
     def _interrupt_unfinished(self, now: datetime) -> int:
         """Mark the runs an earlier life left unfinished; return how many there were."""
@@ -293,7 +310,8 @@ class Daemon:
             allowed_user_ids=set(policy.allowed_user_ids),
             status_provider=lambda: self._api.status_summary(),
             on_change=self._wake_scheduler, on_outbox=self._wake_outbox,
-            confirmations=ConfirmationRepo(self._db), manual=runner, audit=self._audit)
+            confirmations=ConfirmationRepo(self._db), manual=runner, audit=self._audit,
+            monitors_provider=lambda: self._monitors.views())
         channel = TelegramChannel(token=self._telegram_token, allowed_user_ids=set(policy.allowed_user_ids),
                                   handler=handler, meta=self._meta)
         self._telegram_handler, self._telegram = handler, channel
@@ -304,7 +322,7 @@ class Daemon:
         api = Api(version=__version__, started_at=self._started_at, loader=self._loader, db=self._db,
                   reminders=self._reminders, outbox=self._outbox_repo, audit=self._audit,
                   status_extra=self._channels_status, reload_config=self.reload_config,
-                  doctor_checks=self.run_doctor)
+                  doctor_checks=self.run_doctor, monitors=self._monitors)
         api.register(dispatcher)
         self._dispatcher, self._api = dispatcher, api
         self._unix_server = UnixRpcServer(self._paths.socket_path, dispatcher)
@@ -328,7 +346,7 @@ class Daemon:
         await self._unix_server.start()
         if self._http_server is not None:
             await self._http_server.start()
-        self._scheduler = Scheduler([self._reminders], now=utc_now)
+        self._scheduler = Scheduler([self._reminders, self._monitors], now=utc_now)
         self._scheduler_task = asyncio.create_task(self._scheduler.run())
         self._outbox_task = asyncio.create_task(self._outbox_sender.run())
         if self._telegram is not None:
@@ -523,6 +541,8 @@ class Daemon:
             self._config_error_alert(exc)
             raise
         self._snapshot = snapshot
+        self._monitors.reload(snapshot, utc_now())
+        self._wake_scheduler()
         old_desktop_enabled = self._desktop_enabled
         self._apply_snapshot_flags(snapshot)
         allowed = set(snapshot.policy.telegram.allowed_user_ids) if snapshot.policy.telegram is not None else set()
@@ -682,7 +702,7 @@ class Daemon:
         if not self._started or self._stop_event.is_set():
             raise RuntimeError("the daemon is not running")
         snapshot = self._snapshot
-        return [
+        checks = [
             _check("config", True, snapshot.config_hash),
             self._check_database(),
             self._check_scripts(snapshot),
@@ -692,6 +712,8 @@ class Daemon:
             self._check_desktop(),
             self._check_outbox(),
         ]
+        checks.extend(await self._check_monitor_dependencies(snapshot))
+        return checks
 
     def _check_database(self) -> Check:
         try:
@@ -757,6 +779,96 @@ class Daemon:
     def _check_outbox(self) -> Check:
         pending, dead = self._outbox_repo.count_pending(), self._outbox_repo.count_dead()
         return _check("outbox", dead == 0, f"pending={pending} dead={dead}")
+
+    async def _check_monitor_dependencies(self, snapshot: ConfigSnapshot) -> list[Check]:
+        types = {monitor.type for monitor in snapshot.monitors}
+        checks: list[Check] = []
+        if "journal_errors" in types:
+            checks.append(await self._check_journal(snapshot))
+        if types & {"temperature", "battery"}:
+            checks.append(await self._check_sensors(snapshot))
+        if "ping_check" in types:
+            checks.append(await self._check_ping())
+        if "tailscale_status" in types:
+            checks.append(await self._check_tailscale(snapshot))
+        return checks
+
+    async def _check_journal(self, snapshot: ConfigSnapshot) -> Check:
+        scopes = list(dict.fromkeys(
+            monitor.params.scope for monitor in snapshot.monitors if monitor.type == "journal_errors"))
+        problems: list[str] = []
+        readable: list[str] = []
+        for scope in scopes:
+            argv = ["journalctl", *(["--user"] if scope == "user" else []),
+                    "--no-pager", "--quiet", "--output=json", "-n", "1"]
+            try:
+                result = await monitor_checks.run_command(argv, 5.0)
+            except Exception as exc:
+                problems.append(f"{scope}: {_error_text(exc)}")
+                continue
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+                problems.append(f"{scope}: {redact_text(detail)}")
+            else:
+                readable.append(f"{scope} journal readable")
+        if problems:
+            return _check("journal", False, "; ".join(problems + readable))
+        return _check("journal", True, "; ".join(readable))
+
+    async def _check_sensors(self, snapshot: ConfigSnapshot) -> Check:
+        types = {monitor.type for monitor in snapshot.monitors}
+        problems: list[str] = []
+        good: list[str] = []
+        if "temperature" in types:
+            try:
+                sensors = await asyncio.to_thread(monitor_checks.psutil.sensors_temperatures)
+            except Exception as exc:
+                problems.append(f"temperature: {type(exc).__name__}")
+            else:
+                if sensors:
+                    good.append("temperature sensors ok")
+                else:
+                    problems.append("temperature sensors unavailable")
+        if "battery" in types:
+            try:
+                battery = await asyncio.to_thread(monitor_checks.psutil.sensors_battery)
+            except Exception as exc:
+                problems.append(f"battery: {type(exc).__name__}")
+            else:
+                if battery is not None:
+                    good.append(f"battery {float(battery.percent):.0f}%")
+                else:
+                    problems.append("battery not found")
+        return _check("sensors", not problems, "; ".join(problems or good))
+
+    async def _check_ping(self) -> Check:
+        try:
+            result = await monitor_checks.run_command(
+                ["ping", "-n", "-c", "1", "-W", "1", "--", "127.0.0.1"], 5.0)
+        except Exception as exc:
+            return _check("ping", False, _error_text(exc))
+        if result.returncode in (0, 1):
+            return _check("ping", True, "ping works")
+        detail = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+        return _check("ping", False, redact_text(detail))
+
+    async def _check_tailscale(self, snapshot: ConfigSnapshot) -> Check:
+        binary = snapshot.policy.network.tailscale.bin
+        try:
+            result = await monitor_checks.run_command([binary, "status", "--json"], 5.0)
+        except Exception as exc:
+            return _check("tailscale", False, _error_text(exc))
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+            return _check("tailscale", False, redact_text(detail))
+        try:
+            payload = json.loads(result.stdout or "null")
+        except ValueError:
+            return _check("tailscale", False, "invalid JSON")
+        if not isinstance(payload, dict):
+            return _check("tailscale", False, "invalid JSON")
+        state = str(payload.get("BackendState") or "unknown")
+        return _check("tailscale", state == "Running", f"state={state}")
 
 
 async def run_daemon(paths: DataPaths) -> int:

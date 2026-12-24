@@ -10,7 +10,13 @@ from .store.db import Database
 from .timeutil import format_utc, utc_now
 
 _SECRET_KEY = re.compile(r"token|password|secret|api_key", re.IGNORECASE)
+_SECRET_VALUE = re.compile(r"(?:bot)?\d{6,}:[A-Za-z0-9_-]{20,}|Bearer\s+\S+|[A-Za-z0-9_-]{32,}")
 REDACTED = "***"
+
+
+def redact_text(text: str) -> str:
+    """Secret-looking substrings in free text (bot tokens, Bearer, long tokens) become `***`."""
+    return _SECRET_VALUE.sub(REDACTED, text)
 
 
 def redact_args(value: Any) -> Any:

@@ -37,6 +37,7 @@ USAGE = (
     "Команды:\n"
     "/status — состояние демона\n"
     "/reminders — активные напоминания\n"
+    "/monitors — состояние мониторов\n"
     "/remind in <интервал> <текст> — напомнить через интервал (30m, 2h, 1d)\n"
     "/remind at <дата и время> <текст> — напомнить в момент (2026-12-20T09:00)\n"
     "/cancel <№> — отменить напоминание\n"
@@ -45,6 +46,7 @@ USAGE = (
     "/help — эта подсказка"
 )
 NO_REMINDERS = "Активных напоминаний нет."
+NO_MONITORS = "Мониторы не настроены."
 UNKNOWN_BUTTON = "Ошибка: не понял кнопку."
 NO_MANUAL = "Ошибка: ручное управление не настроено."
 BUTTON_RUN = "✅ Выполнить"
@@ -53,7 +55,9 @@ BUTTON_CANCEL = "❌ Отмена"
 
 @dataclass(frozen=True)
 class ParsedCommand:
-    kind: Literal["status", "reminders", "remind_in", "remind_at", "cancel", "help", "run", "sh", "unknown"]
+    kind: Literal[
+        "status", "reminders", "monitors", "remind_in", "remind_at", "cancel", "help", "run", "sh", "unknown",
+    ]
     text: str = ""
     duration: str | None = None
     at: str | None = None
@@ -78,7 +82,7 @@ _AUDIT_SECRET = re.compile(r"(?:bot)?\d{6,}:[A-Za-z0-9_-]{20,}|Bearer\s+\S+|[A-Z
 
 _HEAD = re.compile(r"(\S+)(?:\s+(.*))?", re.DOTALL)
 _REMIND = re.compile(r"(in|at)\s+(\S+)\s+(.+)", re.IGNORECASE | re.DOTALL)
-_PLAIN = ("status", "reminders", "help")
+_PLAIN = ("status", "reminders", "monitors", "help")
 _MANUAL = ("run", "sh")
 
 
@@ -221,6 +225,7 @@ class TelegramCommandHandler:
         confirmations: ConfirmationRepo | None = None,
         manual: ManualRunner | None = None,
         audit: AuditLogger | None = None,
+        monitors_provider: Callable[[], list[dict[str, Any]]] | None = None,
     ) -> None:
         if manual is not None and (confirmations is None or audit is None):
             raise ValueError("manual control needs confirmations and audit")
@@ -236,6 +241,7 @@ class TelegramCommandHandler:
         self._confirmations = confirmations
         self._manual = manual
         self._audit = audit
+        self._monitors_provider = monitors_provider
         self._tasks: set[asyncio.Task[None]] = set()
 
     async def handle_update(
@@ -318,6 +324,8 @@ class TelegramCommandHandler:
             return _Reaction(self._status_provider(), False)
         if command.kind == "reminders":
             return _Reaction(self._listing(), False)
+        if command.kind == "monitors":
+            return _Reaction(self._monitors_listing(), False)
         if command.kind in ("remind_in", "remind_at"):
             return _Reaction.of(self._create(command, now))
         if command.kind == "cancel":
@@ -608,4 +616,22 @@ class TelegramCommandHandler:
                  for reminder in active[:MAX_LISTED]]
         if len(active) > MAX_LISTED:
             lines.append(f"… и ещё {len(active) - MAX_LISTED}")
+        return "\n".join(lines)
+
+    def _monitors_listing(self) -> str:
+        monitors = self._monitors_provider() if self._monitors_provider is not None else []
+        if not monitors:
+            return NO_MONITORS
+        lines: list[str] = []
+        for item in monitors[:MAX_LISTED]:
+            line = f"{item.get('id', '?')}: {item.get('status', 'unknown')}"
+            value = item.get("value")
+            if value is not None:
+                line += f" ({value})"
+            error = item.get("last_error")
+            if error:
+                line += f" — {' '.join(str(error).split())}"
+            lines.append(line)
+        if len(monitors) > MAX_LISTED:
+            lines.append(f"… и ещё {len(monitors) - MAX_LISTED}")
         return "\n".join(lines)
