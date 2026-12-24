@@ -424,6 +424,7 @@ class Daemon:
             self._scheduler.stop()
         if self._outbox_sender is not None:
             self._outbox_sender.stop()
+        started = asyncio.get_running_loop().time()
         workers = [task for task in (self._scheduler_task, self._outbox_task) if task is not None]
         if workers:
             _done, pending = await asyncio.wait(workers, timeout=SHUTDOWN_GRACE)
@@ -435,6 +436,9 @@ class Daemon:
             for task in workers:
                 if task.done() and not task.cancelled():
                     task.exception()                     # taken, so asyncio does not warn about it later
+        if self._monitors is not None:                   # monitor checks run outside the scheduler loop
+            remaining = max(0.0, SHUTDOWN_GRACE - (asyncio.get_running_loop().time() - started))
+            await self._monitors.stop(remaining)
         periodic = [task for task in (self._housekeeping_task, self._watchdog_task) if task is not None]
         for task in periodic:
             task.cancel()
@@ -508,6 +512,8 @@ class Daemon:
             self._scheduler.stop()
         if self._outbox_sender is not None:
             self._outbox_sender.stop()
+        if self._monitors is not None:
+            await self._monitors.stop()
         if self._telegram is not None:
             try:
                 await self._telegram.stop()
@@ -799,16 +805,19 @@ class Daemon:
         problems: list[str] = []
         readable: list[str] = []
         for scope in scopes:
-            argv = ["journalctl", *(["--user"] if scope == "user" else []),
-                    "--no-pager", "--quiet", "--output=json", "-n", "1"]
+            argv = ["journalctl", "--user" if scope == "user" else "--system",
+                    "--no-pager", "--output=json", "-n", "1"]
             try:
                 result = await monitor_checks.run_command(argv, 5.0)
             except Exception as exc:
                 problems.append(f"{scope}: {_error_text(exc)}")
                 continue
+            stderr = result.stderr.strip()
             if result.returncode != 0:
-                detail = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+                detail = stderr or result.stdout.strip() or f"exit {result.returncode}"
                 problems.append(f"{scope}: {redact_text(detail)}")
+            elif stderr:
+                problems.append(f"{scope}: {redact_text(stderr)}")
             else:
                 readable.append(f"{scope} journal readable")
         if problems:
@@ -836,7 +845,10 @@ class Daemon:
                 problems.append(f"battery: {type(exc).__name__}")
             else:
                 if battery is not None:
-                    good.append(f"battery {float(battery.percent):.0f}%")
+                    try:
+                        good.append(f"battery {float(battery.percent):.0f}%")
+                    except (TypeError, ValueError, AttributeError):
+                        problems.append("battery percent unavailable")
                 else:
                     problems.append("battery not found")
         return _check("sensors", not problems, "; ".join(problems or good))

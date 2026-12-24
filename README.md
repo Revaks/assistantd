@@ -26,9 +26,9 @@
 ### Мониторинг и алерты (Этап 2)
 
 - **`monitors.yaml`** (рядом с `policy.yaml`): список мониторов с `id`, `type`, `params`, порогами и общими полями `interval` (60s), `timeout` (5s), `debounce` (0s), `hysteresis` (0), `repeat_every` (6h, 0s — без повторов), `alert` (true). Дефолты берутся из `defaults.monitor_interval|monitor_timeout|monitor_repeat_every` в `policy.yaml`.
-- **13 типов проверок**: `disk_usage`, `memory`, `load`, `temperature`, `systemd_failed`, `service_active`, `journal_errors`, `http_check`, `tcp_check`, `battery`, `file_age`, `tailscale_status`, `ping_check` (подробности, параметры и пороги — в [RUNNING.md](RUNNING.md#мониторинг-monitorsyaml)). Проверки выполняются параллельно (не более 8 одновременно), медленные/блокирующие операции уходят в поток или внешнюю команду без shell; таймаут проверки — `timeout`.
+- **13 типов проверок**: `disk_usage`, `memory`, `load`, `temperature`, `systemd_failed`, `service_active`, `journal_errors`, `http_check`, `tcp_check`, `battery`, `file_age`, `tailscale_status`, `ping_check` (подробности, параметры и пороги — в [RUNNING.md](RUNNING.md#мониторинг-monitorsyaml)). Проверки запускаются фоновыми задачами (не более 8 одновременно) и не задерживают планировщик напоминаний; медленные/блокирующие операции уходят в поток или внешнюю команду без shell с очисткой группы процессов; таймаут проверки — `timeout`. Секреты в summary/деталях/URL (ключи вида `api_key=…`, `password=…`, `token=…`, `secret=…` и т.п.) редактируются перед записью в состояние, события, алерты и выдачу API.
 - **Состояния и дебаунс**: `ok | warn | crit | unknown`; пороги с гистерезисом при выходе из `warn`/`crit`; дебаунс кандидата (`pending_status`/`pending_since`) переживает рестарт; 3 подряд ошибки/таймаута переводят в `unknown`, успешная проверка возвращает из `unknown` по обычным порогам. Переходы пишутся в `events` (`monitor.state_changed`) и в ту же транзакцию ставят алерт в outbox (`warn → warning`, `crit|unknown → critical`, `ok → info` «восстановлено»); пока статус `warn|crit|unknown`, алерт повторяется каждые `repeat_every`. `alert: false` оставляет события, но не шлёт встроенные уведомления.
-- **Reload**: мониторы с тем же `id` и `type` сохраняют состояние и расписание; новый `id` или изменённый `type` стартуют с чистого состояния (аудит `monitor.reset`), удалённые удаляются из `monitor_state` (аудит `monitor.removed`), история событий остаётся. Все мониторы проверяются сразу при старте.
+- **Reload**: мониторы с тем же `id` и `type` сохраняют состояние и расписание; новый `id` стартует с чистого состояния; изменённый `type` сбрасывает состояние с аудитом `monitor.reset` (как и очистка устаревшей строки при старте); удалённые удаляются из `monitor_state` (аудит `monitor.removed`), история событий остаётся. Все мониторы проверяются сразу при старте.
 - **Просмотр**: `assistant monitors`, `monitors.list` / `monitors.get {id}` по API, `/monitors` в Telegram.
 - **Зависимости**: `psutil` (память, температура, батарея) и `httpx` (HTTP-проверки) — ставятся с пакетом; для `journal_errors` нужен доступ к journald, для `ping_check` — `ping` с правами на ICMP (иначе проверка уходит в `unknown` с подсказкой использовать `tcp_check`), для `tailscale_status` — CLI `tailscale` (`network.tailscale.bin`, по умолчанию `tailscale`).
 
@@ -55,7 +55,7 @@
 ### Проверки
 
 ```sh
-.venv/bin/pytest -q          # Python: 923 теста (живые тесты systemd-run пропускаются без systemd --user)
+.venv/bin/pytest -q          # Python: 946 тестов (живые тесты systemd-run пропускаются без systemd --user)
 npm test                     # веб-стенд: 92 теста (Vitest)
 npm run typecheck
 npm run lint

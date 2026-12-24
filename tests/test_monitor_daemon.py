@@ -12,7 +12,7 @@ from assistantd.channels.telegram_commands import TelegramCommandHandler
 from assistantd.cli import ControlClient, main
 from assistantd.daemon import Daemon
 from assistantd.monitors import checks as monitor_checks
-from assistantd.monitors.checks import CommandResult
+from assistantd.monitors.checks import CheckResult, CommandResult
 from assistantd.paths import default_paths
 
 T0_DISK = 'monitors:\n  - id: disk-root\n    type: disk_usage\n    params: {path: /}\n' \
@@ -333,6 +333,14 @@ async def test_doctor_checks_journal_sensors_ping_and_tailscale_when_configured(
         assert by_name["tailscale"]["detail"] == "state=Running"
         assert any(argv and argv[0] == "ping" for argv in calls)
         assert any(argv and argv[0] == "tailscale" for argv in calls)
+        journal_args = [argv for argv in calls if argv and argv[0] == "journalctl"]
+        assert journal_args and all("--system" in argv and "--quiet" not in argv for argv in journal_args)
+
+        monkeypatch.setattr(monitor_checks.psutil, "sensors_battery",
+                            lambda: SimpleNamespace(percent=None, power_plugged=True))
+        checks = {check["name"]: check for check in await d.run_doctor()}
+        assert checks["sensors"]["ok"] is False
+        assert "battery percent unavailable" in checks["sensors"]["detail"]
 
         async def broken_run(argv, timeout):
             if argv[0] == "journalctl":
@@ -358,6 +366,54 @@ async def test_doctor_checks_journal_sensors_ping_and_tailscale_when_configured(
         assert all(checks[name]["ok"] for name in BASELINE_CHECKS)
     finally:
         await stopped(d)
+
+
+async def test_doctor_journal_hint_on_stderr_is_not_readable(tmp_path, monkeypatch):
+    p = paths(tmp_path)
+    write_config(p, "monitors:\n  - id: journal\n    type: journal_errors\n    params: {}\n"
+                    "    thresholds: {warn: 1, crit: 2}\n", policy_yaml="desktop:\n  enabled: false\n")
+    secret = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
+
+    async def run(argv, timeout):
+        if argv[0] == "journalctl":
+            return CommandResult(0, "", f"Hint: You are currently not seeing messages from other users and the system. {secret}")
+        raise AssertionError(argv)
+
+    monkeypatch.setattr(monitor_checks, "run_command", run)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        checks = {check["name"]: check for check in await d.run_doctor()}
+        assert checks["journal"]["ok"] is False
+        assert "not seeing messages" in checks["journal"]["detail"]
+        assert secret not in checks["journal"]["detail"] and "***" in checks["journal"]["detail"]
+    finally:
+        await stopped(d)
+
+
+async def test_shutdown_cancels_monitor_check_in_flight(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon_module, "SHUTDOWN_GRACE", 0.2)
+    monkeypatch.setattr(daemon_module, "SHUTDOWN_CANCEL_WAIT", 0.2)
+    p = paths(tmp_path)
+    write_config(p, T0_DISK, policy_yaml="desktop:\n  enabled: false\n")
+    started = asyncio.Event()
+
+    async def slow(monitor, context):
+        started.set()
+        await asyncio.sleep(30)
+        return CheckResult(OK, 1.0, "late")
+
+    monkeypatch.setattr(monitor_checks, "run_check", slow)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        await until(started.is_set, what="the monitor check to start")
+        began = time.monotonic()
+    finally:
+        await stopped(d)
+    assert time.monotonic() - began < 2.0
+    assert db_rows(p, "SELECT monitor_id FROM monitor_state") == []
+    assert db_rows(p, "SELECT id FROM events") == []
 
 
 async def test_doctor_adds_no_monitor_checks_for_other_types(tmp_path):

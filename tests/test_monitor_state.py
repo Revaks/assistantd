@@ -238,18 +238,47 @@ def test_debounce_zero_transitions_at_once():
     assert t.state.status == WARN and t.state.pending_status is None and t.event is not None
 
 
-def test_debounce_candidate_cleared_by_error():
+def test_debounce_candidate_survives_non_transition_error():
     monitor = disk(debounce="2m")
     state = MonitorState(monitor_id="mon", status=OK, since=T0, value=50.0)
     state = step(monitor, state, res(WARN, 90.0), T0 + timedelta(minutes=1)).state
-    assert state.pending_status == WARN
+    assert state.pending_status == WARN and state.pending_since == T0 + timedelta(minutes=1)
     t = step(monitor, state, res(ERROR, None, "boom"), T0 + timedelta(minutes=2))
-    assert t.state.pending_status is None and t.state.pending_since is None
     assert t.state.status == OK and t.state.last_error == "boom"
-    # the previous pending deadline no longer counts: a fresh candidate is needed
+    assert t.state.pending_status == WARN and t.state.pending_since == T0 + timedelta(minutes=1)
+    # the target did not change, so the original candidate deadline still counts
     t = step(monitor, t.state, res(WARN, 90.0), T0 + timedelta(minutes=3))
-    assert t.state.status == OK and t.state.pending_status == WARN
-    assert t.state.pending_since == T0 + timedelta(minutes=3)
+    assert t.state.status == WARN and t.event["previous_state"] == OK
+    assert t.state.pending_status is None and t.state.pending_since is None
+
+
+def test_errors_do_not_reset_a_candidate_until_unknown():
+    monitor = disk(debounce="10m")
+    state = MonitorState(monitor_id="mon", status=OK, since=T0, value=50.0)
+    state = step(monitor, state, res(WARN, 90.0), T0).state
+    assert state.pending_status == WARN
+    for index in range(1, 3):
+        t = step(monitor, state, res(ERROR, None, "boom"), T0 + timedelta(minutes=index))
+        assert t.state.pending_status == WARN and t.state.status == OK
+        state = t.state
+    t = step(monitor, state, res(ERROR, None, "boom"), T0 + timedelta(minutes=3))
+    assert t.state.status == UNKNOWN and t.state.pending_status is None and t.state.pending_since is None
+    assert t.event["previous_state"] == OK and t.event["state"] == UNKNOWN
+
+
+def test_details_are_redacted_in_state_event_and_alert():
+    monitor = disk()
+    secret_url = "http://nas/health?api_key=abc123"
+    result = CheckResult(
+        OK, 50.0, f"checked {secret_url} password=hunter2",
+        {"url": secret_url, "password": "hunter2", "nested": {"token": "tok"}, "note": "secret=zzz", "n": 1})
+    t = step(monitor, None, result, T0)
+    assert t.state.details == {
+        "url": "http://nas/health?api_key=***", "password": "***", "nested": {"token": "***"},
+        "note": "secret=***", "n": 1}
+    assert t.event["details"] == t.state.details
+    assert "abc123" not in t.event["summary"] and "hunter2" not in t.event["summary"]
+    assert "abc123" not in t.alert.text and "hunter2" not in t.alert.text and "tok" not in t.alert.text
 
 
 # --- errors and unknown ----------------------------------------------------

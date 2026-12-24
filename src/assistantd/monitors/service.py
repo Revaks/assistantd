@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any
 
-from ..audit import AuditLogger, redact_text
+from ..audit import AuditLogger, redact_details, redact_text
 from ..bus import Event, EventBus
 from ..config.loader import ConfigSnapshot
 from ..config.models import PolicyConfig
@@ -66,6 +66,8 @@ class MonitorService(DueHandler):
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._policy, self._config = _from_snapshot(snapshot)
         self._due: dict[str, datetime] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._in_flight: dict[str, object] = {}
 
     # --- configuration -------------------------------------------------------
 
@@ -79,6 +81,8 @@ class MonitorService(DueHandler):
                 if monitor is None:
                     self._state_repo.delete(monitor_id)
                     self._audit_monitor("monitor.removed", monitor_id, "removed")
+                # A state row without a recorded type (meta lost or restored DB) is taken as the
+                # configured type: §12.1 requires restoring debounce candidates from monitor_state.
                 elif monitor_id in prior_types and prior_types[monitor_id] != monitor.type:
                     self._state_repo.delete(monitor_id)
                     self._audit_monitor(
@@ -104,6 +108,9 @@ class MonitorService(DueHandler):
                     self._state_repo.delete(monitor_id)
                     self._audit_monitor("monitor.reset", monitor_id, "new monitor id")
             self._write_types(new_config)
+        for monitor_id in set(old_config) | set(new_config):
+            if old_config.get(monitor_id) != new_config.get(monitor_id):
+                self._in_flight.pop(monitor_id, None)    # an old check may be discarded by its result check
         self._policy, self._config = new_policy, new_config
         new_due = {monitor_id: due for monitor_id, due in self._due.items() if monitor_id in new_config}
         for monitor_id, monitor in new_config.items():
@@ -147,29 +154,67 @@ class MonitorService(DueHandler):
         return min(dues) if dues else None
 
     async def fire_due(self, now: datetime) -> None:
-        due = [
-            monitor for monitor_id, monitor in self._config.items()
-            if monitor_id in self._due and self._due[monitor_id] <= now
-        ]
-        if not due:
-            return
-        for monitor in due:
-            self._due[monitor.id] = now + timedelta(seconds=effective_interval(monitor, self._policy))
-        results = await asyncio.gather(*(self._run(monitor, now) for monitor in due), return_exceptions=True)
-        posted = False
-        for monitor, outcome in zip(due, results):
-            if isinstance(outcome, BaseException):
-                if isinstance(outcome, asyncio.CancelledError):
-                    raise outcome
-                log.error("assistantd: monitor %s failed unexpectedly: %s", monitor.id, type(outcome).__name__)
+        """Dispatch due checks as background tasks and return at once: the scheduler must not wait for them."""
+        for monitor_id, monitor in self._config.items():
+            due_at = self._due.get(monitor_id)
+            if due_at is None or due_at > now:
                 continue
+            self._due[monitor_id] = now + timedelta(seconds=effective_interval(monitor, self._policy))
+            if monitor_id in self._in_flight:
+                continue                                # the previous check of this monitor is still running
+            token = object()
+            self._in_flight[monitor_id] = token
+            task = asyncio.create_task(self._check_and_apply(monitor, now, token))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+    async def _check_and_apply(self, monitor: MonitorConfig, now: datetime, token: object) -> None:
+        try:
+            result = await self._run(monitor, now)
             current = self._config.get(monitor.id)
             if current is None or current != monitor:
-                continue                                # removed or changed while the check was in flight
-            if await self._apply(monitor, outcome, now):
-                posted = True
-        if posted:
-            self._on_outbox()
+                return                                  # removed or changed while the check was in flight
+            if await self._apply(monitor, result, now):
+                self._on_outbox()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("assistantd: monitor %s could not be applied", monitor.id)
+        finally:
+            if self._in_flight.get(monitor.id) is token:
+                del self._in_flight[monitor.id]
+
+    async def wait_idle(self) -> None:
+        """Wait for every check currently in flight to finish (used by tests and orderly shutdown)."""
+        while self._tasks:
+            tasks = list(self._tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._tasks.difference_update(tasks)
+
+    def running_tasks(self) -> list[asyncio.Task[None]]:
+        return list(self._tasks)
+
+    async def stop(self, timeout: float | None = None) -> None:
+        """Wait up to `timeout` for checks in flight, then cancel the rest and wait for cleanup."""
+        tasks = list(self._tasks)
+        if not tasks:
+            return
+        if timeout is not None and timeout > 0:
+            _done, pending = await asyncio.wait(tasks, timeout=timeout)
+            for task in pending:
+                task.cancel()
+            if pending:
+                _done, stubborn = await asyncio.wait(pending, timeout=1.0)
+                if stubborn:
+                    log.error("assistantd: a monitor check did not stop after its cancellation")
+                for task in pending:
+                    if task.done() and not task.cancelled():
+                        task.exception()
+        else:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._in_flight.clear()
 
     async def _run(self, monitor: MonitorConfig, now: datetime) -> CheckResult:
         timeout = effective_timeout(monitor, self._policy)
@@ -244,7 +289,7 @@ class MonitorService(DueHandler):
         return self._view(monitor, self._state_repo.get(monitor_id))
 
     def _view(self, monitor: MonitorConfig, state: MonitorState | None) -> dict[str, Any]:
-        data = monitor.model_dump(mode="json")
+        data = redact_details(monitor.model_dump(mode="json"))
         data["interval"] = monitor.interval if monitor.interval is not None else self._policy.defaults.monitor_interval
         data["timeout"] = monitor.timeout if monitor.timeout is not None else self._policy.defaults.monitor_timeout
         data["repeat_every"] = (
@@ -252,10 +297,11 @@ class MonitorService(DueHandler):
         data.update({
             "status": state.status if state is not None else UNKNOWN,
             "since": _stamp(state.since if state is not None else None),
-            "value": state.value if state is not None else None,
-            "details": dict(state.details or {}) if state is not None else {},
+            "value": redact_details(state.value) if state is not None else None,
+            "details": redact_details(dict(state.details or {})) if state is not None else {},
             "last_checked_at": _stamp(state.last_checked_at if state is not None else None),
-            "last_error": state.last_error if state is not None else None,
+            "last_error": (redact_text(state.last_error)
+                           if state is not None and state.last_error is not None else None),
             "consecutive_errors": state.consecutive_errors if state is not None else 0,
             "pending_status": state.pending_status if state is not None else None,
             "pending_since": _stamp(state.pending_since if state is not None else None),

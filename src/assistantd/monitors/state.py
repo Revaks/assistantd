@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
-from ..audit import redact_text
+from ..audit import redact_details, redact_text
 from ..config.models import PolicyConfig
 from ..config.monitors import (
     HIGHER_IS_WORSE,
@@ -145,7 +145,7 @@ def advance_state(
     """One check result in, next persisted state out (event and alert are queued by the caller)."""
     prior = state.status if state is not None else UNKNOWN
     since = state.since if state is not None and state.since is not None else now
-    details = dict(result.details or {})
+    details = redact_details(dict(result.details or {}))
     summary = redact_text(result.summary or "")
     channels = tuple(channels)
 
@@ -157,11 +157,13 @@ def advance_state(
             monitor_id=monitor.id, status=prior, since=since,
             value=state.value if state is not None else None, details=details,
             last_checked_at=now, last_error=error_text, consecutive_errors=consecutive,
-            pending_status=None, pending_since=None,
+            pending_status=state.pending_status if state is not None else None,
+            pending_since=state.pending_since if state is not None else None,
             last_notified_level=state.last_notified_level if state is not None else None,
             last_notified_at=state.last_notified_at if state is not None else None)
         if consecutive >= max_errors and prior != UNKNOWN:
-            new = replace(base, status=UNKNOWN, since=now, value=None)
+            new = replace(base, status=UNKNOWN, since=now, value=None,
+                          pending_status=None, pending_since=None)
             event = _event(monitor.id, prior, UNKNOWN, None, error_text, details, now)
             alert = None
             if monitor.alert and channels:

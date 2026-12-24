@@ -166,6 +166,12 @@ def test_structural_errors_are_reported(tmp_path, yaml_text, needle):
     ("monitors:\n  - id: mon\n    type: file_age\n    params: {path: /x}\n    thresholds: {warn: 26x, crit: 50h}\n", "duration"),
     ("monitors:\n  - id: mon\n    type: http_check\n    params: {url: ftp://host/x}\n", "http(s) URL"),
     ("monitors:\n  - id: mon\n    type: http_check\n    params: {url: \"http://user:pass@host/x\"}\n", "credentials"),
+    ("monitors:\n  - id: mon\n    type: http_check\n    params: {url: \"http://host:99999/x\"}\n", "http(s) URL"),
+    ("monitors:\n  - id: mon\n    type: http_check\n    params: {url: \"http://host:abc/x\"}\n", "http(s) URL"),
+    ("monitors:\n  - id: mon\n    type: http_check\n    params: {url: \"http://host:0/x\"}\n", "http(s) URL"),
+    ("monitors:\n  - id: mon\n    type: disk_usage\n    params: {path: /}\n    thresholds: {warn: .nan, crit: 95}\n", "finite"),
+    ("monitors:\n  - id: mon\n    type: disk_usage\n    params: {path: /}\n    thresholds: {warn: 80, crit: .inf}\n", "finite"),
+    ("monitors:\n  - id: mon\n    type: battery\n    thresholds: {warn: -inf, crit: 10}\n", "finite"),
     ("monitors:\n  - id: mon\n    type: tcp_check\n    params: {host: \"-bad\", port: 1}\n", "hostname or IP"),
     ("monitors:\n  - id: mon\n    type: tcp_check\n    params: {host: host, port: 0}\n", "port"),
     ("monitors:\n  - id: mon\n    type: tcp_check\n    params: {host: host, port: 70000}\n", "port"),
@@ -200,6 +206,27 @@ def test_optional_params_can_be_omitted(tmp_path):
     assert by_id["journal-mon"].params.window == "5m" and by_id["journal-mon"].params.priority == "err"
     assert by_id["tail-mon"].params.required_peers == []
     assert by_id["battery-mon"].params.model_dump() == {}
+
+
+@pytest.mark.parametrize("policy_yaml, needle", [
+    ("defaults:\n  monitor_interval: 0s\n", "monitor_interval"),
+    ("defaults:\n  monitor_timeout: 0s\n", "monitor_timeout"),
+    ("defaults:\n  monitor_max_consecutive_errors: 0\n", "monitor_max_consecutive_errors"),
+])
+def test_policy_monitor_defaults_are_validated(tmp_path, policy_yaml, needle):
+    write(tmp_path / "policy.yaml", policy_yaml)
+    write(tmp_path / "monitors.yaml", "monitors: []\n")
+    with pytest.raises(ConfigError) as exc:
+        ConfigLoader(tmp_path).load_initial()
+    errors = " ".join(exc.value.errors)
+    assert needle in errors, errors
+
+
+def test_policy_monitor_repeat_every_may_be_zero(tmp_path):
+    write(tmp_path / "policy.yaml", "defaults:\n  monitor_repeat_every: 0s\n")
+    write(tmp_path / "monitors.yaml", "monitors: []\n")
+    snapshot = ConfigLoader(tmp_path).load_initial()
+    assert snapshot.policy.defaults.monitor_repeat_every == "0s"
 
 
 def test_equal_thresholds_are_allowed(tmp_path):

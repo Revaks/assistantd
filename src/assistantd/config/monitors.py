@@ -74,6 +74,12 @@ def _url(value: str) -> str:
         raise ValueError("expected an http(s) URL")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("credentials are not allowed in the URL")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("expected an http(s) URL with a valid port") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("expected an http(s) URL with a valid port")
     return value
 
 
@@ -111,9 +117,12 @@ Port = Annotated[int, Field(ge=1, le=65535)]
 Status = Annotated[int, Field(ge=100, le=599)]
 
 
+FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
+
+
 class HigherThresholds(_Model):
-    warn: float
-    crit: float
+    warn: FiniteFloat
+    crit: FiniteFloat
 
     @model_validator(mode="after")
     def _order(self) -> "HigherThresholds":
@@ -123,8 +132,8 @@ class HigherThresholds(_Model):
 
 
 class LowerThresholds(_Model):
-    warn: float
-    crit: float
+    warn: FiniteFloat
+    crit: FiniteFloat
 
     @model_validator(mode="after")
     def _order(self) -> "LowerThresholds":

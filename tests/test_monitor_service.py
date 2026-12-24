@@ -101,6 +101,11 @@ def reload_monitors(s, monitors_yaml, when):
     return snapshot
 
 
+async def fire(s, when):
+    await s.service.fire_due(when)
+    await s.service.wait_idle()
+
+
 def state_repo(s):
     return MonitorStateRepo(s.db)
 
@@ -167,7 +172,7 @@ async def test_prepare_cleans_stale_state_and_schedules_everything(tmp_path):
     ]
     assert s.service.next_due() == T0
 
-    await s.service.fire_due(T0)
+    await fire(s, T0)
     assert {call.monitor.id for call in s.checker.calls} == {"keep", "changed"}
     assert repo.get("keep").status == OK and repo.get("changed").status == OK
     assert len(events(s)) == 2
@@ -195,7 +200,7 @@ async def test_prepare_restores_debounce_candidate_and_transitions_without_waiti
 
     s.service.prepare(T0)
     assert repo.get("disk-root") == pending               # prepare does not touch a live state row
-    await s.service.fire_due(T0)
+    await fire(s, T0)
     state = repo.get("disk-root")
     assert state.status == CRIT and state.since == T0 and state.value == 96.0
     assert state.pending_status is None and state.pending_since is None
@@ -222,13 +227,13 @@ async def test_prepare_restores_candidate_whose_debounce_is_not_over(tmp_path):
     s.meta.set(MONITOR_TYPES_KEY, json.dumps({"disk-root": "disk_usage"}))
     s.checker.set("disk-root", CheckResult(OK, 90.0, "disk 90"))
     s.service.prepare(T0)
-    await s.service.fire_due(T0)
+    await fire(s, T0)
     state = repo.get("disk-root")
     assert state.status == OK and state.pending_status == WARN
     assert state.pending_since == T0 - timedelta(minutes=1)
     assert events(s) == [] and messages(s) == []
     s.checker.set("disk-root", CheckResult(OK, 91.0, "disk 91"))
-    await s.service.fire_due(T0 + timedelta(minutes=1))
+    await fire(s, T0 + timedelta(minutes=1))
     state = repo.get("disk-root")
     assert state.status == WARN and state.since == T0 + timedelta(minutes=1)
     assert events(s)[0][3]["state"] == WARN
@@ -257,7 +262,7 @@ async def test_fire_due_persists_state_event_bus_and_outbox_in_one_flow(tmp_path
     s.bus.subscribe(subscriber)
     s.checker.set("disk-root", CheckResult(WARN, 90.5, "/: 90.5% занято", {"path": "/"}))
     s.service.prepare(T0)
-    await s.service.fire_due(T0)
+    await fire(s, T0)
 
     state = state_repo(s).get("disk-root")
     assert state.status == WARN and state.value == 90.5 and state.details == {"path": "/"}
@@ -290,9 +295,9 @@ async def test_fire_due_persists_state_event_bus_and_outbox_in_one_flow(tmp_path
     assert s.checker.calls[0].timeout == 7.0 and s.checker.calls[0].now == T0
     assert s.service.next_due() == T0 + timedelta(seconds=30)
 
-    await s.service.fire_due(T0 + timedelta(seconds=29))
+    await fire(s, T0 + timedelta(seconds=29))
     assert len(s.checker.calls) == 1
-    await s.service.fire_due(T0 + timedelta(seconds=30))
+    await fire(s, T0 + timedelta(seconds=30))
     assert len(s.checker.calls) == 2
     assert len(events(s)) == 1 and len(messages(s)) == 2     # same state: no new transition or alert
     assert s.wakes == [1]
@@ -323,7 +328,7 @@ async def test_errors_and_timeouts_become_unknown_then_recover(tmp_path):
     s.checker.set("slow", sleeper)
     s.service.prepare(T0)
     began = time.monotonic()
-    await s.service.fire_due(T0)
+    await fire(s, T0)
     elapsed = time.monotonic() - began
     assert 0.9 <= elapsed < 5
 
@@ -338,7 +343,7 @@ async def test_errors_and_timeouts_become_unknown_then_recover(tmp_path):
 
     s.checker.set("broken", CheckResult(OK, 50.0, "disk ok"))
     s.checker.set("slow", CheckResult(OK, 10.0, "memory ok"))
-    await s.service.fire_due(T0 + timedelta(minutes=1))
+    await fire(s, T0 + timedelta(minutes=1))
     broken = state_repo(s).get("broken")
     assert broken.status == OK and broken.consecutive_errors == 0 and broken.last_error is None
     payload = events(s)[0][3]
@@ -358,7 +363,7 @@ async def test_three_errors_go_unknown_and_recovery_is_reported(tmp_path):
     s.service.prepare(T0)
     for index in range(5):
         s.clock.now = T0 + timedelta(minutes=index)
-        await s.service.fire_due(s.clock())
+        await fire(s, s.clock())
 
     rows = events(s)
     assert [row[3]["state"] for row in rows] == [OK, "unknown", OK]
@@ -388,7 +393,7 @@ async def test_debounce_hysteresis_and_repeat_every_end_to_end(tmp_path):
     async def at(when, result):
         s.clock.now = when
         s.checker.set("disk-root", result)
-        await s.service.fire_due(when)
+        await fire(s, when)
 
     await at(T0, CheckResult(OK, 50.0, "disk 50"))
     state = state_repo(s).get("disk-root")
@@ -458,7 +463,7 @@ async def test_alert_false_suppresses_alerts_and_no_channels_means_no_outbox(tmp
     s.checker.set("quiet", CheckResult(WARN, 90.0, "disk 90"))
     s.checker.set("loud", CheckResult(CRIT, 95.0, "memory 95"))
     s.service.prepare(T0)
-    await s.service.fire_due(T0)
+    await fire(s, T0)
     assert len(events(s)) == 2                              # events are written regardless
     assert messages(s) == [] and s.wakes == []
     for monitor_id in ("quiet", "loud"):
@@ -467,18 +472,18 @@ async def test_alert_false_suppresses_alerts_and_no_channels_means_no_outbox(tmp
 
     s.flags["desktop"] = True
     s.clock.now = T0 + timedelta(minutes=1)
-    await s.service.fire_due(s.clock())
+    await fire(s, s.clock())
     assert messages(s) == []                                # alert:false still off; no-channel warning never marked
 
     quiet = build(tmp_path / "b", DISK.replace("thresholds: {warn: 85, crit: 95}",
                                                "thresholds: {warn: 85, crit: 95}\n    alert: false"))
     quiet.checker.set("disk-root", CheckResult(CRIT, 99.0, "disk 99"))
     quiet.service.prepare(T0)
-    await quiet.service.fire_due(T0)
+    await fire(quiet, T0)
     assert len(events(quiet)) == 1 and messages(quiet) == []
     quiet.clock.now = T0 + timedelta(days=7)
     quiet.checker.set("disk-root", CheckResult(CRIT, 99.0, "disk 99"))
-    await quiet.service.fire_due(quiet.clock())
+    await fire(quiet, quiet.clock())
     assert messages(quiet) == []
 
 
@@ -505,7 +510,7 @@ async def test_reload_keeps_same_id_and_type_and_resets_or_removes_others(tmp_pa
     s.checker.set("remove", CheckResult(OK, 50.0, "mem 50"))
     s.checker.set("change", CheckResult(WARN, 20.0, "battery 20"))
     s.service.prepare(T0)
-    await s.service.fire_due(T0)
+    await fire(s, T0)
     keep_before = state_repo(s).get("keep")
     assert len(events(s)) == 3
 
@@ -550,7 +555,7 @@ async def test_reload_keeps_same_id_and_type_and_resets_or_removes_others(tmp_pa
     s.checker.set("fresh", CheckResult(OK, True, "http ok"))
     s.checker.calls.clear()
     s.clock.now = T1
-    await s.service.fire_due(T1)
+    await fire(s, T1)
     assert {call.monitor.id for call in s.checker.calls} == {"change", "fresh"}
     assert repo.get("keep") == keep_before
     assert repo.get("change").status == OK and repo.get("fresh").status == OK
@@ -558,13 +563,13 @@ async def test_reload_keeps_same_id_and_type_and_resets_or_removes_others(tmp_pa
 
     s.clock.now = T1 + timedelta(seconds=30)                # T0+40s: fresh only
     s.checker.calls.clear()
-    await s.service.fire_due(s.clock())
+    await fire(s, s.clock())
     assert [call.monitor.id for call in s.checker.calls] == ["fresh"]
     assert s.service.next_due() == T0 + timedelta(seconds=60)
 
     s.clock.now = T0 + timedelta(seconds=60)
     s.checker.calls.clear()
-    await s.service.fire_due(s.clock())
+    await fire(s, s.clock())
     assert [call.monitor.id for call in s.checker.calls] == ["keep"]
     keep_after = repo.get("keep")
     assert keep_after.status == CRIT and keep_after.value == 99.0
@@ -607,11 +612,11 @@ async def test_result_of_removed_monitor_is_discarded(tmp_path):
 
     s.checker.set("disk-root", slow)
     s.service.prepare(T0)
-    task = asyncio.create_task(s.service.fire_due(T0))
+    await s.service.fire_due(T0)
     await asyncio.wait_for(started.wait(), timeout=1)
     reload_monitors(s, "monitors: []\n", T0)
     release.set()
-    await asyncio.wait_for(task, timeout=1)
+    await asyncio.wait_for(s.service.wait_idle(), timeout=1)
     assert state_repo(s).get("disk-root") is None
     assert events(s) == [] and messages(s) == [] and s.wakes == []
 
@@ -628,11 +633,11 @@ async def test_result_of_reconfigured_same_id_and_type_is_discarded(tmp_path):
 
     s.checker.set("disk-root", slow)
     s.service.prepare(T0)
-    task = asyncio.create_task(s.service.fire_due(T0))
+    await s.service.fire_due(T0)
     await asyncio.wait_for(started.wait(), timeout=1)
     reload_monitors(s, DISK.replace("{warn: 85, crit: 95}", "{warn: 50, crit: 60}"), T0)
     release.set()
-    await asyncio.wait_for(task, timeout=1)
+    await asyncio.wait_for(s.service.wait_idle(), timeout=1)
     assert state_repo(s).get("disk-root") is None
     assert events(s) == [] and messages(s) == []
 
@@ -649,13 +654,13 @@ async def test_checks_run_concurrently_but_not_more_than_eight(tmp_path):
 
     s.checker.default = slow
     s.service.prepare(T0)
-    await s.service.fire_due(T0)
+    await fire(s, T0)
     assert 2 <= s.checker.max_active <= 8
     assert len(s.checker.calls) == 10
     assert all(state_repo(s).get(f"web-{index:02d}").status == OK for index in range(10))
 
 
-async def test_cancelling_fire_due_writes_nothing(tmp_path):
+async def test_stopping_cancels_checks_in_flight_without_writing(tmp_path):
     s = build(tmp_path, DISK)
     started = asyncio.Event()
 
@@ -666,13 +671,166 @@ async def test_cancelling_fire_due_writes_nothing(tmp_path):
 
     s.checker.set("disk-root", endless)
     s.service.prepare(T0)
-    task = asyncio.create_task(s.service.fire_due(T0))
+    await s.service.fire_due(T0)
     await asyncio.wait_for(started.wait(), timeout=1)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    assert s.service.running_tasks()
+    await s.service.stop()
+    assert s.service.running_tasks() == []
     assert state_repo(s).get("disk-root") is None
     assert events(s) == [] and messages(s) == []
+
+
+async def test_slow_check_does_not_block_scheduler_or_reminders(tmp_path):
+    from assistantd.reminders import ReminderService
+    from assistantd.scheduler import Scheduler
+    from assistantd.store.reminders import ReminderRepo
+
+    s = build(tmp_path, DISK)
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow(monitor, context):
+        started.set()
+        await release.wait()
+        return CheckResult(WARN, 90.0, "late")
+
+    s.checker.set("disk-root", slow)
+    s.service.prepare(T0)
+    reminders = ReminderService(
+        db=s.db, repo=ReminderRepo(s.db), outbox=s.outbox, desktop_enabled=lambda: True,
+        telegram_enabled=lambda: False, now=s.clock)
+    reminders.create(text="tea", due_at=T0, created_by="user")
+    scheduler = Scheduler([reminders, s.service], now=s.clock)
+    began = time.monotonic()
+    await scheduler.tick(T0)
+    elapsed = time.monotonic() - began
+    assert elapsed < 0.2
+    assert [reminder.status for reminder in reminders.list("notified")] == ["notified"]
+    await asyncio.wait_for(started.wait(), timeout=1)
+    assert s.service.running_tasks()                         # the monitor check runs in the background
+    release.set()
+    await s.service.wait_idle()
+    assert state_repo(s).get("disk-root").status == WARN
+
+
+async def test_apply_failure_rolls_back_state_event_and_outbox(tmp_path, monkeypatch):
+    s = build(tmp_path, DISK)
+    s.checker.set("disk-root", CheckResult(WARN, 90.0, "disk 90"))
+    s.service.prepare(T0)
+    original_append = s.service._events.append
+    monkeypatch.setattr(s.service._events, "append", lambda **kwargs: (_ for _ in ()).throw(RuntimeError("db down")))
+    await fire(s, T0)
+    assert state_repo(s).get("disk-root") is None and events(s) == [] and messages(s) == []
+    monkeypatch.setattr(s.service._events, "append", original_append)
+    await fire(s, T0 + timedelta(minutes=1))
+    state = state_repo(s).get("disk-root")
+    assert state.status == WARN and len(events(s)) == 1 and len(messages(s)) == 1
+
+    s.checker.set("disk-root", CheckResult(CRIT, 96.0, "disk 96"))
+    monkeypatch.setattr(s.outbox, "enqueue", lambda **kwargs: (_ for _ in ()).throw(RuntimeError("outbox down")))
+    await fire(s, T0 + timedelta(minutes=2))
+    state = state_repo(s).get("disk-root")
+    assert state.status == WARN and state.value == 90.0
+    assert len(events(s)) == 1 and len(messages(s)) == 1
+
+
+async def test_prepare_keeps_state_when_type_record_is_missing(tmp_path):
+    s = build(tmp_path, DISK)
+    repo = state_repo(s)
+    seeded = MonitorState(
+        monitor_id="disk-root", status="ok", since=T0 - timedelta(minutes=5), value=50.0, details={},
+        pending_status="warn", pending_since=T0 - timedelta(minutes=1))
+    with s.db.transaction():
+        repo.upsert(seeded)
+    s.service.prepare(T0)                                    # no meta.monitor_types at all
+    assert repo.get("disk-root") == seeded
+    assert json.loads(s.meta.get(MONITOR_TYPES_KEY)) == {"disk-root": "disk_usage"}
+
+
+async def test_secrets_in_http_url_and_details_are_not_stored_or_exposed(tmp_path):
+    raw_url = "http://nas/health?api_key=abc123"
+    yaml = f"""monitors:
+  - id: web
+    type: http_check
+    params: {{url: "{raw_url}"}}
+"""
+    s = build(tmp_path, yaml)
+    s.checker.set("web", CheckResult(
+        OK, True, f"{raw_url}: HTTP 200", {
+            "url": raw_url, "api_key": "abc123", "nested": {"password": "hunter2"},
+            "note": "secret=zzz", "status": 200}))
+    s.service.prepare(T0)
+    await fire(s, T0)
+    state = state_repo(s).get("web")
+    assert state.details == {
+        "url": "http://nas/health?api_key=***", "api_key": "***",
+        "nested": {"password": "***"}, "note": "secret=***", "status": 200}
+    event = events(s)[0][3]
+    assert event["details"] == state.details
+    for secret in ("abc123", "hunter2", "zzz"):
+        assert secret not in json.dumps(event, ensure_ascii=False)
+        assert secret not in state.last_error if state.last_error else True
+        assert secret not in json.dumps(messages(s), ensure_ascii=False)
+    alert_text = messages(s)[0][1]["text"]
+    assert "api_key=***" in alert_text and "abc123" not in alert_text
+    view = s.service.get_view("web")
+    assert view["params"] == {"url": "http://nas/health?api_key=***", "expected_status": 200}
+    assert view["details"] == state.details
+    assert "abc123" not in json.dumps(view, ensure_ascii=False)
+    stored = s.db.conn.execute(
+        "SELECT value_json, details_json FROM monitor_state WHERE monitor_id = 'web'").fetchone()
+    assert "abc123" not in stored["value_json"] + stored["details_json"]
+    raw_events = " ".join(row["payload_json"] for row in s.db.conn.execute("SELECT payload_json FROM events"))
+    raw_outbox = " ".join(row["payload_json"] for row in s.db.conn.execute("SELECT payload_json FROM outbox"))
+    assert "abc123" not in raw_events and "abc123" not in raw_outbox
+
+
+async def test_reload_starts_new_check_while_old_one_is_in_flight(tmp_path):
+    s = build(tmp_path, DISK)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def old_slow(monitor, context):
+        started.set()
+        await release.wait()
+        return CheckResult(WARN, 90.0, "old")
+
+    s.checker.set("disk-root", old_slow)
+    s.service.prepare(T0)
+    await s.service.fire_due(T0)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    reload_monitors(s, DISK.replace("{warn: 85, crit: 95}", "{warn: 50, crit: 70}"), T0)
+    s.checker.set("disk-root", CheckResult(OK, 65.0, "new"))
+    await s.service.fire_due(T0 + timedelta(seconds=60))   # the old check is still blocked, the new one is due
+    for _ in range(100):
+        if state_repo(s).get("disk-root") is not None:
+            break
+        await asyncio.sleep(0.01)
+    state = state_repo(s).get("disk-root")
+    assert state is not None and state.status == WARN and state.value == 65.0
+    release.set()
+    await s.service.wait_idle()
+    assert [row[3]["summary"] for row in events(s)] == ["new"]
+
+
+async def test_views_redact_legacy_unredacted_state(tmp_path):
+    raw_url = "http://nas/health?api_key=abc123"
+    yaml = f"""monitors:
+  - id: web
+    type: http_check
+    params: {{url: "{raw_url}"}}
+"""
+    s = build(tmp_path, yaml)
+    state_repo(s).upsert(MonitorState(
+        monitor_id="web", status="warn", value="secret=zzz", details={"url": raw_url, "password": "hunter2"},
+        last_error="failed api_key=abc123"))
+    view = s.service.get_view("web")
+    assert view["details"] == {"url": "http://nas/health?api_key=***", "password": "***"}
+    assert view["last_error"] == "failed api_key=***"
+    assert view["value"] == "secret=***"
+    assert view["params"]["url"] == "http://nas/health?api_key=***"
+    assert "abc123" not in json.dumps(view, ensure_ascii=False)
+    assert "hunter2" not in json.dumps(view, ensure_ascii=False)
 
 
 # --- views -----------------------------------------------------------------
@@ -708,7 +866,7 @@ async def test_views_show_config_effective_defaults_and_state(tmp_path):
 
     s.checker.set("disk-root", CheckResult(WARN, 90.0, "disk 90", {"path": "/", "free": 10}))
     s.service.prepare(T0)
-    await s.service.fire_due(T0)
+    await fire(s, T0)
     assert s.checker.calls[0].timeout == 2.0 and s.checker.calls[0].monitor.id == "disk-root"
     assert s.service.next_due() == T0 + timedelta(seconds=45)
 
@@ -719,7 +877,7 @@ async def test_views_show_config_effective_defaults_and_state(tmp_path):
     assert view["details"] == {"path": "/", "free": 10}
 
     s.checker.set("disk-root", CheckResult(WARN, 91.0, "disk 91", {"path": "/"}))
-    await s.service.fire_due(T0 + timedelta(minutes=2))
+    await fire(s, T0 + timedelta(minutes=2))
     view = s.service.get_view("disk-root")
     assert view["status"] == WARN and view["since"] == format_utc(T0 + timedelta(minutes=2))
     assert view["pending_status"] is None and view["pending_since"] is None
@@ -729,7 +887,7 @@ async def test_views_show_config_effective_defaults_and_state(tmp_path):
     assert view["interval"] == "45s" and view["timeout"] == "2s" and view["repeat_every"] == "10m"
 
     s.checker.set("disk-root", RuntimeError("broken"))
-    await s.service.fire_due(T0 + timedelta(minutes=5))
+    await fire(s, T0 + timedelta(minutes=5))
     view = s.service.get_view("disk-root")
     assert view["status"] == WARN and view["consecutive_errors"] == 1
     assert view["last_error"] == "RuntimeError: broken"

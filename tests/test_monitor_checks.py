@@ -137,12 +137,13 @@ async def test_systemd_failed_parses_units_and_scope():
     assert result.raw_status == WARN and result.value == 2
     assert result.details == {"scope": "user", "units": ["foo.service", "nginx.service"]}
     argv, timeout = calls[0]
-    assert argv == ["systemctl", "--user", "list-units", "--type=service", "--state=failed",
+    assert argv == ["systemctl", "--user", "list-units", "--state=failed",
                     "--no-legend", "--plain", "--no-pager"]
     assert timeout == 5.0
     system = mon(type="systemd_failed", params={"scope": "system"}, thresholds={"warn": 1, "crit": 1})
     result = await checks.check_systemd_failed(system, ctx(run_command=command(stdout="")))
     assert (result.raw_status, result.value) == (OK, 0)
+    assert "юнитов" in result.summary
     with pytest.raises(RuntimeError, match="boom"):
         await checks.check_systemd_failed(system, ctx(run_command=command(returncode=1, stderr="boom")))
     with pytest.raises(RuntimeError) as exc:
@@ -158,9 +159,12 @@ async def test_service_active_states_and_scope():
     assert result.details == {"unit": "nginx.service", "scope": "system", "state": "active"}
     assert calls[0][0] == ["systemctl", "is-active", "nginx.service"]
     user = mon(type="service_active", params={"unit": "foo.service", "scope": "user"})
-    result = await checks.check_service_active(user, ctx(run_command=command(returncode=3, stdout="inactive\n")))
+    user_calls = []
+    result = await checks.check_service_active(
+        user, ctx(run_command=command(returncode=3, stdout="inactive\n", calls=user_calls)))
     assert (result.raw_status, result.value) == (CRIT, False)
     assert result.details["state"] == "inactive"
+    assert user_calls[0][0] == ["systemctl", "--user", "is-active", "foo.service"]
     failed = await checks.check_service_active(user, ctx(run_command=command(returncode=0, stdout="failed\n")))
     assert (failed.raw_status, failed.value) == (CRIT, False)
     with pytest.raises(RuntimeError, match="nope"):
@@ -180,15 +184,26 @@ async def test_journal_errors_counts_and_builds_window():
     assert result.details == {"unit": "nginx.service", "scope": "user", "window": "10m", "priority": "warning"}
     argv, _ = calls[0]
     since = f"@{int((T0 - timedelta(minutes=10)).timestamp())}"
-    assert argv == ["journalctl", "--user", "--no-pager", "--quiet", "--output=json",
+    assert argv == ["journalctl", "--user", "--no-pager", "--output=json",
                     "--priority", "warning", "--since", since, "-u", "nginx.service"]
     no_unit = mon(type="journal_errors", params={}, thresholds={"warn": 1, "crit": 1})
     calls.clear()
     result = await checks.check_journal_errors(no_unit, ctx(run_command=command(stdout="", calls=calls)))
     assert (result.raw_status, result.value) == (OK, 0)
+    assert calls[0][0] == ["journalctl", "--system", "--no-pager", "--output=json",
+                           "--priority", "err", "--since", f"@{int((T0 - timedelta(minutes=5)).timestamp())}"]
     assert "-u" not in calls[0][0]
+    assert "quiet" not in " ".join(calls[0][0])
     with pytest.raises(RuntimeError, match="denied"):
         await checks.check_journal_errors(no_unit, ctx(run_command=command(returncode=1, stderr="denied")))
+
+
+async def test_journal_errors_stderr_hint_is_an_error_not_zero():
+    monitor = mon(type="journal_errors", params={}, thresholds={"warn": 1, "crit": 1})
+    hint = "Hint: You are currently not seeing messages from other users and the system."
+    with pytest.raises(RuntimeError, match="not seeing"):
+        await checks.check_journal_errors(
+            monitor, ctx(run_command=command(returncode=0, stdout='{"MESSAGE":"user"}\n', stderr=hint)))
 
 
 async def test_http_check_matches_status_and_keeps_latency():
@@ -385,6 +400,32 @@ async def test_run_command_cancellation_kills_the_process():
     assert time.monotonic() - started < 3
 
 
+async def test_run_command_timeout_kills_the_process_group(tmp_path):
+    pid_file = tmp_path / "child.pid"
+    code = (
+        "import subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+        "time.sleep(30)\n"
+    )
+    with pytest.raises(TimeoutError):
+        await checks.run_command([sys.executable, "-c", code], 0.5)
+    for _ in range(100):
+        if pid_file.exists() and pid_file.read_text().strip():
+            break
+        await asyncio.sleep(0.01)
+    child_pid = int(pid_file.read_text().strip())
+    alive = True
+    for _ in range(100):
+        try:
+            os.kill(child_pid, 0)
+        except ProcessLookupError:
+            alive = False
+            break
+        await asyncio.sleep(0.02)
+    assert alive is False
+
+
 async def test_http_get_real_response_without_redirects():
     seen = []
 
@@ -415,9 +456,28 @@ async def test_http_get_real_response_without_redirects():
 
 
 async def test_redact_text_hides_secret_shapes():
-    from assistantd.audit import redact_text
+    from assistantd.audit import redact_details, redact_text
     token = "123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghi"
     assert redact_text(f"bad {token} here") == "bad *** here"
     assert redact_text("Authorization: Bearer abcdef") == "Authorization: ***"
     assert redact_text("key " + "a" * 32) == "key ***"
     assert redact_text("plain text 42") == "plain text 42"
+    assert redact_text("http://nas/health?api_key=abc123&x=1") == "http://nas/health?api_key=***&x=1"
+    assert redact_text("password=hunter2 secret: zzz") == "password=*** secret: ***"
+    assert redact_text('{"api_key": "abc"}') == '{"api_key": ***}'
+    assert redact_details({"url": "http://nas/x?token=abc", "password": "p",
+                           "nested": [{"api_key": "k"}], "n": 3}) == {
+        "url": "http://nas/x?token=***", "password": "***", "nested": [{"api_key": "***"}], "n": 3}
+
+
+async def test_tcp_check_real_timeout(monkeypatch):
+    monitor = mon(type="tcp_check", params={"host": "127.0.0.1", "port": 1})
+
+    async def hanging(host, port):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(checks.asyncio, "open_connection", hanging)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        await checks.check_tcp(monitor, ctx(timeout=0.05))
+    assert time.monotonic() - started < 2.0

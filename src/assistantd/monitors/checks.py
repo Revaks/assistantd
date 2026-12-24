@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -60,19 +61,27 @@ CommandRunner = Callable[[Sequence[str], float], Awaitable[CommandResult]]
 HttpGetter = Callable[[str, float], Awaitable[tuple[int, float]]]
 
 
+def _kill(proc: asyncio.subprocess.Process) -> None:
+    """The command and anything it started: a wrapper must not leave its child behind."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 async def run_command(argv: Sequence[str], timeout: float) -> CommandResult:
-    """Run one external command without a shell; a timeout or cancellation kills it."""
+    """Run one external command without a shell; a timeout or cancellation kills its process group."""
     proc = await asyncio.create_subprocess_exec(
         *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE)
+        stderr=asyncio.subprocess.PIPE, start_new_session=True)
     try:
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=max(0.1, timeout))
     except TimeoutError:
-        proc.kill()
+        _kill(proc)
         await proc.wait()
         raise TimeoutError(f"{argv[0]} не ответил за {timeout:g} с") from None
     except asyncio.CancelledError:
-        proc.kill()
+        _kill(proc)
         await proc.wait()
         raise
     return CommandResult(
@@ -183,7 +192,7 @@ async def check_temperature(monitor: TemperatureMonitor, ctx: CheckContext) -> C
 async def check_systemd_failed(monitor: SystemdFailedMonitor, ctx: CheckContext) -> CheckResult:
     scope = monitor.params.scope
     argv = ["systemctl", *(["--user"] if scope == "user" else []),
-            "list-units", "--type=service", "--state=failed", "--no-legend", "--plain", "--no-pager"]
+            "list-units", "--state=failed", "--no-legend", "--plain", "--no-pager"]
     result = await ctx.run_command(argv, ctx.timeout)
     if result.returncode != 0:
         raise RuntimeError(_safe(f"systemctl: {result.stderr.strip() or result.stdout.strip() or result.returncode}"))
@@ -197,7 +206,7 @@ async def check_systemd_failed(monitor: SystemdFailedMonitor, ctx: CheckContext)
         units.append(text.split()[0])
     units = sorted(set(units))
     value = len(units)
-    return CheckResult(_raw_level(value, monitor), value, f"упавших сервисов ({scope}): {value}",
+    return CheckResult(_raw_level(value, monitor), value, f"упавших юнитов ({scope}): {value}",
                        {"scope": scope, "units": units})
 
 
@@ -248,14 +257,18 @@ async def check_service_active(monitor: ServiceActiveMonitor, ctx: CheckContext)
 async def check_journal_errors(monitor: JournalErrorsMonitor, ctx: CheckContext) -> CheckResult:
     params = monitor.params
     since = int((ctx.now - parse_duration(params.window)).timestamp())
-    argv = ["journalctl", *(["--user"] if params.scope == "user" else []),
-            "--no-pager", "--quiet", "--output=json", "--priority", params.priority,
+    scope_flag = "--user" if params.scope == "user" else "--system"
+    argv = ["journalctl", scope_flag, "--no-pager", "--output=json", "--priority", params.priority,
             "--since", f"@{since}"]
     if params.unit:
         argv += ["-u", params.unit]
     result = await ctx.run_command(argv, ctx.timeout)
     if result.returncode != 0:
         raise RuntimeError(_safe(f"journalctl: {result.stderr.strip() or result.stdout.strip() or result.returncode}"))
+    if result.stderr.strip():
+        # journalctl exits 0 with only a hint on stderr when the journal is not readable (missing
+        # systemd-journal/adm access or no system journal); that must not look like zero errors.
+        raise RuntimeError(_safe(f"journalctl: {result.stderr.strip()}"))
     count = sum(1 for line in result.stdout.splitlines() if line.strip())
     return CheckResult(
         _raw_level(count, monitor), count,
@@ -296,6 +309,8 @@ async def check_tcp(monitor: TcpCheckMonitor, ctx: CheckContext) -> CheckResult:
 
 
 async def check_ping(monitor: PingCheckMonitor, ctx: CheckContext) -> CheckResult:
+    # The monitor timeout must cover the whole command: iputils sends one packet per second and
+    # waits up to params.timeout for the last reply (~ (count - 1) + timeout seconds).
     params = monitor.params
     timeout_seconds = max(1, int(parse_duration(params.timeout).total_seconds()))
     argv = ["ping", "-n", "-c", str(params.count), "-W", str(timeout_seconds), "--", params.host]
