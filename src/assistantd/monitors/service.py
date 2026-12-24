@@ -298,7 +298,7 @@ class MonitorService(DueHandler):
             "value": redact_details(state.value) if state is not None else None,
             "details": redact_details(dict(state.details or {})) if state is not None else {},
             "last_checked_at": _stamp(state.last_checked_at if state is not None else None),
-            "last_error": (redact_text(state.last_error)
+            "last_error": (redact_details(state.last_error)
                            if state is not None and state.last_error is not None else None),
             "consecutive_errors": state.consecutive_errors if state is not None else 0,
             "pending_status": state.pending_status if state is not None else None,

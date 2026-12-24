@@ -939,8 +939,29 @@ async def test_long_valid_monitor_id_and_structured_fields_are_not_redacted(tmp_
     assert state.details == {"path": long_path, "units": [long_unit]}
     event = events(s)[0][3]
     assert event["monitor_id"] == long_id and event["details"] == state.details
+    assert long_path in event["summary"]
     assert json.loads(s.meta.get(MONITOR_TYPES_KEY)) == {long_id: "file_age"}
-    assert long_id in messages(s)[0][1]["text"]
+    alert_text = messages(s)[0][1]["text"]
+    assert long_id in alert_text and long_path in alert_text
+
+
+async def test_long_unit_name_preserved_in_summary_and_details(tmp_path):
+    long_unit = "very-long-service-unit-name-1234567890.service"
+    yaml = f"""monitors:
+  - id: svc
+    type: service_active
+    params: {{unit: "{long_unit}"}}
+"""
+    s = build(tmp_path, yaml)
+    s.checker.set("svc", CheckResult(OK, True, f"{long_unit}: active",
+                                     {"unit": long_unit, "scope": "system", "state": "active"}))
+    s.service.prepare(T0)
+    await fire(s, T0)
+    event = events(s)[0][3]
+    assert long_unit in event["summary"] and event["details"]["unit"] == long_unit
+    assert long_unit in messages(s)[0][1]["text"]
+    view = s.service.get_view("svc")
+    assert view["params"]["unit"] == long_unit and view["details"]["unit"] == long_unit
 
 
 # --- views -----------------------------------------------------------------

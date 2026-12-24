@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
-from ..audit import redact_details, redact_text
+from ..audit import redact_details
 from ..config.models import PolicyConfig
 from ..config.monitors import (
     HIGHER_IS_WORSE,
@@ -99,7 +99,7 @@ def _value_text(value: Any) -> str:
 
 
 def alert_text(monitor_id: str, state: str, summary: str, value: Any) -> str:
-    summary = redact_text(summary)
+    summary = redact_details(summary)
     if state == OK:
         return f"assistantd: монитор {monitor_id}: ok (восстановлено) — {summary} (значение: {_value_text(value)})"
     return f"assistantd: монитор {monitor_id}: {state} — {summary} (значение: {_value_text(value)})"
@@ -146,12 +146,12 @@ def advance_state(
     prior = state.status if state is not None else UNKNOWN
     since = state.since if state is not None and state.since is not None else now
     details = redact_details(dict(result.details or {}))
-    summary = redact_text(result.summary or "")
+    summary = redact_details(result.summary or "")
     channels = tuple(channels)
 
     if result.raw_status == ERROR:
         consecutive = (state.consecutive_errors if state is not None else 0) + 1
-        error_text = redact_text(result.summary or str(details.get("error") or "error"))
+        error_text = redact_details(result.summary or str(details.get("error") or "error"))
         max_errors = int(policy.defaults.monitor_max_consecutive_errors)
         base = MonitorState(
             monitor_id=monitor.id, status=prior, since=since,

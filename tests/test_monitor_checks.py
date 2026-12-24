@@ -461,6 +461,12 @@ async def test_redact_text_hides_secret_shapes():
     assert redact_text(f"bad {token} here") == "bad *** here"
     assert redact_text("Authorization: Bearer abcdef") == "Authorization: ***"
     assert redact_text("Authorization: Basic dXNlcjpwYXNz") == "Authorization: ***"
+    assert redact_text("Authorization: bearer abc123") == "Authorization: ***"
+    assert redact_text("Basic configuration error") == "Basic configuration error"
+    assert redact_text("bearer abc123") == "***"
+    assert redact_text("Basic dXNlcjpwYXNz") == "***"
+    assert redact_text("refresh_token=abc123 client_secret=s3 id_token=t1 secret_key=k9") == (
+        "refresh_token=*** client_secret=*** id_token=*** secret_key=***")
     assert redact_text("http://user:pass@host/x?api_key=abc") == "http://***@host/x?api_key=***"
     assert redact_text("key " + "a" * 32) == "key ***"
     assert redact_text("plain text 42") == "plain text 42"
@@ -476,6 +482,10 @@ async def test_redact_text_hides_secret_shapes():
         "id": long_id, "path": long_path, "units": [long_unit],
         "url": "http://nas/x?token=***", "password": "***", "nested": [{"api_key": "***"}],
         "note": "secret=***", "n": 3}
+    assert redact_details({"refresh_token": "abc123", "X-Api-Key": "k"}) == {
+        "refresh_token": "***", "X-Api-Key": "***"}
+    assert redact_details("Basic configuration error") == "Basic configuration error"
+    assert redact_details("Authorization: bearer abc123") == "Authorization: ***"
 
 
 async def test_tcp_check_real_timeout(monkeypatch):
