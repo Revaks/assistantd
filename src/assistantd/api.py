@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .audit import AuditLogger
 from .config.loader import ConfigError, ConfigLoader, ConfigSnapshot
+from .monitors.service import MonitorService
 from .reminders import InvalidReminderStateError, Reminder, ReminderNotFoundError, ReminderService
 from .rpc import APP_ERR_CONFIG, APP_ERR_INVALID_STATE, APP_ERR_NOT_FOUND, JSONRPC_INVALID_PARAMS, RpcDispatcher, RpcError
 from .store.db import Database
@@ -41,6 +42,10 @@ class _ListParams(_Params):
 
 class _IdParams(_Params):
     id: int = Field(strict=True, gt=0)
+
+
+class _MonitorIdParams(_Params):
+    id: str = Field(min_length=1)
 
 
 class _SnoozeParams(_IdParams):
@@ -91,6 +96,7 @@ class Api:
         status_extra: Callable[[], dict[str, Any]] = lambda: {},
         reload_config: Callable[[], Awaitable[ConfigSnapshot]] | None = None,
         doctor_checks: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
+        monitors: MonitorService | None = None,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         self._version = version
@@ -103,6 +109,7 @@ class Api:
         self._status_extra = status_extra
         self._reload_config = reload_config
         self._doctor_checks = doctor_checks
+        self._monitors = monitors
         self._now = now
 
     def register(self, dispatcher: RpcDispatcher) -> None:
@@ -113,6 +120,8 @@ class Api:
             ("reminders.done", lambda p: self._change("done", p)),
             ("reminders.snooze", lambda p: self._change("snooze", p)),
             ("reminders.cancel", lambda p: self._change("cancel", p)),
+            ("monitors.list", self._monitors_list),
+            ("monitors.get", self._monitors_get),
             ("config.reload", self._reload),
             ("doctor", self._doctor),
         ):
@@ -187,6 +196,17 @@ class Api:
         except ValueError as exc:
             raise RpcError(JSONRPC_INVALID_PARAMS, str(exc)) from None
         return {"ok": True}
+
+    def _monitors_list(self, params: dict) -> list[dict[str, Any]]:
+        _Params.model_validate(params)
+        return [] if self._monitors is None else self._monitors.views()
+
+    def _monitors_get(self, params: dict) -> dict[str, Any]:
+        p = _MonitorIdParams.model_validate(params)
+        view = None if self._monitors is None else self._monitors.get_view(p.id)
+        if view is None:
+            raise RpcError(APP_ERR_NOT_FOUND, f"monitor {p.id} does not exist")
+        return view
 
     async def _reload(self, params: dict) -> dict[str, Any]:
         """Reload the configuration the way the daemon wants it done, and leave a row about it."""

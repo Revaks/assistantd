@@ -26,6 +26,12 @@ def _cidr(value: str) -> str:
         raise ValueError("expected a CIDR network such as 10.0.0.0/8") from None
 
 
+def _positive_duration(value: str) -> str:
+    if parse_duration(value).total_seconds() <= 0:
+        raise ValueError("expected a positive duration")
+    return value
+
+
 def _bounded_duration(min_seconds: int, max_seconds: int):
     def check(value: str) -> str:
         seconds = parse_duration(value).total_seconds()
@@ -37,6 +43,7 @@ def _bounded_duration(min_seconds: int, max_seconds: int):
 
 
 Duration = Annotated[str, AfterValidator(_duration)]
+PositiveDuration = Annotated[str, AfterValidator(_positive_duration)]
 ShellTimeout = Annotated[str, AfterValidator(_bounded_duration(1, 600))]
 Cidr = Annotated[str, AfterValidator(_cidr)]
 Port = Annotated[int, Field(ge=1, le=65535)]
@@ -105,10 +112,10 @@ class DefaultsConfig(_Model):
     systemctl_timeout: Duration = "30s"
     chain_timeout: Duration = "10m"
     step_max_output_bytes: int = 65536
-    monitor_max_consecutive_errors: int = 3
+    monitor_max_consecutive_errors: int = Field(default=3, ge=1)
     monitor_repeat_every: Duration = "6h"
-    monitor_interval: Duration = "60s"
-    monitor_timeout: Duration = "5s"
+    monitor_interval: PositiveDuration = "60s"
+    monitor_timeout: PositiveDuration = "5s"
     rule_max_runs: int = 5
     rule_per: Duration = "1h"
     rule_max_consecutive_failures: int = 3
