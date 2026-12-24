@@ -145,7 +145,7 @@ Telegram-команды состояния: `/status`, `/reminders`, `/monitors`
 |------|--------------|-------|
 | `id` | — | `^[a-z][a-z0-9_-]{1,63}$`, уникален |
 | `type` | — | один из 13 типов ниже |
-| `params` | — | параметры типа (лишние поля запрещены) |
+| `params` | — | параметры типа (лишние поля запрещены); можно опустить, если все поля параметров имеют значения по умолчанию (`load`, `temperature`, `systemd_failed`, `journal_errors`, `battery`, `tailscale_status`) |
 | `thresholds` | — | `{warn, crit}` для числовых типов (для `file_age` — длительности `26h`, `50h`) |
 | `interval` | `defaults.monitor_interval` (`60s`) | период проверки |
 | `timeout` | `defaults.monitor_timeout` (`5s`) | таймаут одной проверки (команда/HTTP-запрос/вся проверка) |

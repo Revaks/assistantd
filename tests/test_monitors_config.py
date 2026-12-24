@@ -185,6 +185,23 @@ def test_field_validation(tmp_path, yaml_text, needle):
         assert errors
 
 
+def test_optional_params_can_be_omitted(tmp_path):
+    monitors = load(tmp_path, "monitors:\n"
+                              "  - id: load-mon\n    type: load\n    thresholds: {warn: 1, crit: 2}\n"
+                              "  - id: temp-mon\n    type: temperature\n    thresholds: {warn: 70, crit: 90}\n"
+                              "  - id: failed-mon\n    type: systemd_failed\n    thresholds: {warn: 1, crit: 2}\n"
+                              "  - id: journal-mon\n    type: journal_errors\n    thresholds: {warn: 1, crit: 2}\n"
+                              "  - id: tail-mon\n    type: tailscale_status\n"
+                              "  - id: battery-mon\n    type: battery\n    thresholds: {warn: 30, crit: 10}\n")
+    by_id = {monitor.id: monitor for monitor in monitors}
+    assert by_id["load-mon"].params.period == "1m"
+    assert by_id["temp-mon"].params.chip is None and by_id["temp-mon"].params.sensor is None
+    assert by_id["failed-mon"].params.scope == "system"
+    assert by_id["journal-mon"].params.window == "5m" and by_id["journal-mon"].params.priority == "err"
+    assert by_id["tail-mon"].params.required_peers == []
+    assert by_id["battery-mon"].params.model_dump() == {}
+
+
 def test_equal_thresholds_are_allowed(tmp_path):
     monitors = load(tmp_path, "monitors:\n  - id: mon\n    type: disk_usage\n    params: {path: /}\n"
                              "    thresholds: {warn: 85, crit: 85}\n")

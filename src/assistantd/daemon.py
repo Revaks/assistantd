@@ -262,6 +262,7 @@ class Daemon:
         interrupted = self._interrupt_unfinished(now)
         if interrupted:
             self._alert(f"assistantd: прервано запусков: {interrupted}")
+        self._monitors.prepare(now)                          # spec §12.1 item 4: restore debounce candidates, due now
         await self._reminders.fire_due(now, at_start=True)   # anything overdue while off is missed (spec §12.1)
         if was_unclean:
             self._alert("assistantd: перезапуск после сбоя")
@@ -277,7 +278,6 @@ class Daemon:
                 outbox=self._outbox_repo, now=now)
         if recovered["expired"] or recovered["interrupted"]:
             self._wake_outbox()
-        self._monitors.prepare(now)
 
     def _interrupt_unfinished(self, now: datetime) -> int:
         """Mark the runs an earlier life left unfinished; return how many there were."""

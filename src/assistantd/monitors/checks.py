@@ -85,7 +85,7 @@ async def run_command(argv: Sequence[str], timeout: float) -> CommandResult:
 async def http_get(url: str, timeout: float) -> tuple[int, float]:
     """One GET without redirects; returns status code and latency in milliseconds."""
     started = time.monotonic()
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
         response = await client.get(url)
     return response.status_code, (time.monotonic() - started) * 1000.0
 

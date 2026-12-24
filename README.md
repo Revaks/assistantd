@@ -55,7 +55,7 @@
 ### Проверки
 
 ```sh
-.venv/bin/pytest -q          # Python: 922 теста (живые тесты systemd-run пропускаются без systemd --user)
+.venv/bin/pytest -q          # Python: 923 теста (живые тесты systemd-run пропускаются без systemd --user)
 npm test                     # веб-стенд: 92 теста (Vitest)
 npm run typecheck
 npm run lint

@@ -229,19 +229,19 @@ class MemoryMonitor(MonitorBase):
 
 class LoadMonitor(MonitorBase):
     type: Literal["load"]
-    params: LoadParams
+    params: LoadParams = LoadParams()
     thresholds: HigherThresholds
 
 
 class TemperatureMonitor(MonitorBase):
     type: Literal["temperature"]
-    params: TemperatureParams
+    params: TemperatureParams = TemperatureParams()
     thresholds: HigherThresholds
 
 
 class SystemdFailedMonitor(MonitorBase):
     type: Literal["systemd_failed"]
-    params: SystemdFailedParams
+    params: SystemdFailedParams = SystemdFailedParams()
     thresholds: HigherThresholds
 
 
@@ -252,7 +252,7 @@ class ServiceActiveMonitor(MonitorBase):
 
 class JournalErrorsMonitor(MonitorBase):
     type: Literal["journal_errors"]
-    params: JournalErrorsParams
+    params: JournalErrorsParams = JournalErrorsParams()
     thresholds: HigherThresholds
 
 
@@ -280,7 +280,7 @@ class FileAgeMonitor(MonitorBase):
 
 class TailscaleStatusMonitor(MonitorBase):
     type: Literal["tailscale_status"]
-    params: TailscaleStatusParams
+    params: TailscaleStatusParams = TailscaleStatusParams()
 
 
 class PingCheckMonitor(MonitorBase):
