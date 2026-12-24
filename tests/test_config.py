@@ -535,3 +535,38 @@ def test_wrapped_input_error_never_quotes_the_exception_message(tmp_path, monkey
 def test_utf8_bom_at_the_start_of_policy_file_is_accepted(tmp_path):
     (tmp_path / "policy.yaml").write_bytes(b"\xef\xbb\xbfdesktop:\n  enabled: false\n")
     assert ConfigLoader(tmp_path).load_initial().policy.desktop.enabled is False
+
+
+# --- manual control from Telegram (spec §5.2, §10.2) -----------------------
+
+
+def test_manual_section_defaults_are_confirm_on_and_shell_off(tmp_path):
+    write(tmp_path / "policy.yaml", "telegram:\n  allowed_user_ids: [1]\n")
+    manual = ConfigLoader(tmp_path).load_initial().policy.telegram.manual
+    assert (manual.confirm, manual.shell.enabled, manual.shell.timeout, manual.shell.max_output) == (
+        True, False, "60s", 4096)
+
+
+def test_manual_section_accepts_explicit_values(tmp_path):
+    write(tmp_path / "policy.yaml",
+          "telegram:\n  allowed_user_ids: [1]\n  manual:\n    confirm: false\n    shell:\n"
+          "      enabled: true\n      timeout: 2m\n      max_output: 8192\n")
+    manual = ConfigLoader(tmp_path).load_initial().policy.telegram.manual
+    assert (manual.confirm, manual.shell.enabled, manual.shell.timeout, manual.shell.max_output) == (
+        False, True, "2m", 8192)
+
+
+@pytest.mark.parametrize("manual, field", [
+    ("    confirm: maybe\n", "telegram.manual.confirm"),
+    ("    bogus: 1\n", "telegram.manual.bogus"),
+    ("    shell:\n      enabled: maybe\n", "telegram.manual.shell.enabled"),
+    ("    shell:\n      bogus: 1\n", "telegram.manual.shell.bogus"),
+    ("    shell:\n      timeout: 0s\n", "telegram.manual.shell.timeout"),
+    ("    shell:\n      timeout: 11m\n", "telegram.manual.shell.timeout"),
+    ("    shell:\n      timeout: 60x\n", "telegram.manual.shell.timeout"),
+    ("    shell:\n      max_output: 63\n", "telegram.manual.shell.max_output"),
+    ("    shell:\n      max_output: 65537\n", "telegram.manual.shell.max_output"),
+])
+def test_manual_section_bounds_and_unknown_fields(tmp_path, manual, field):
+    write(tmp_path / "policy.yaml", "telegram:\n  allowed_user_ids: [1]\n  manual:\n" + manual)
+    assert field in " ".join(failure(tmp_path).errors)

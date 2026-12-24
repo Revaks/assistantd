@@ -26,14 +26,37 @@ def _cidr(value: str) -> str:
         raise ValueError("expected a CIDR network such as 10.0.0.0/8") from None
 
 
+def _bounded_duration(min_seconds: int, max_seconds: int):
+    def check(value: str) -> str:
+        seconds = parse_duration(value).total_seconds()
+        if not min_seconds <= seconds <= max_seconds:
+            raise ValueError(f"expected a duration from {min_seconds}s to {max_seconds}s")
+        return value
+
+    return check
+
+
 Duration = Annotated[str, AfterValidator(_duration)]
+ShellTimeout = Annotated[str, AfterValidator(_bounded_duration(1, 600))]
 Cidr = Annotated[str, AfterValidator(_cidr)]
 Port = Annotated[int, Field(ge=1, le=65535)]
 ScriptId = Annotated[str, StringConstraints(pattern=ID_PATTERN)]
 
 
+class ManualShellConfig(_Model):
+    enabled: bool = False
+    timeout: ShellTimeout = "60s"
+    max_output: int = Field(default=4096, ge=64, le=65536)
+
+
+class ManualConfig(_Model):
+    confirm: bool = True
+    shell: ManualShellConfig = ManualShellConfig()
+
+
 class TelegramConfig(_Model):
     allowed_user_ids: Annotated[list[int], Field(min_length=1)]
+    manual: ManualConfig = ManualConfig()
 
 
 class DesktopConfig(_Model):

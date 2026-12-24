@@ -4,6 +4,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from .config.models import RetentionConfig
+from .store.confirmations import ConfirmationRepo
 from .store.db import Database
 from .store.outbox import OutboxRepo
 from .store.processed import ProcessedRepo
@@ -17,12 +18,14 @@ class Housekeeping:
         db: Database,
         outbox: OutboxRepo,
         processed: ProcessedRepo,
+        confirmations: ConfirmationRepo | None = None,
         retention: RetentionConfig,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         self._db = db
         self._outbox = outbox
         self._processed = processed
+        self._confirmations = confirmations if confirmations is not None else ConfirmationRepo(db)
         self._retention = retention
         self._now = now
 
@@ -45,5 +48,7 @@ class Housekeeping:
             audit = conn.execute("DELETE FROM audit_log WHERE ts < ?", (audit_cutoff,)).rowcount
             outbox_sent = self._outbox.prune_sent(before=current - timedelta(days=retention.outbox_sent_days))
             processed = self._processed.prune(before=current - timedelta(days=retention.processed_messages_days))
+            confirmations = self._confirmations.prune_resolved(before=current - timedelta(days=retention.runs_days))
         return {"events": events, "runs": runs, "run_steps": run_steps, "audit": audit,
-                "outbox_sent": outbox_sent, "processed_messages": processed}
+                "outbox_sent": outbox_sent, "processed_messages": processed,
+                "pending_confirmations": confirmations}

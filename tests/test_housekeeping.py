@@ -119,7 +119,7 @@ def test_outbox_sent_and_processed_are_pruned_while_dead_and_pending_stay(tmp_pa
 def test_the_result_names_exactly_the_six_parts_and_an_empty_run_counts_zeros(tmp_path):
     db, outbox, processed, hk = built(tmp_path)
     res = hk.run_once(T0)
-    assert res == {"events": 0, "runs": 0, "run_steps": 0, "audit": 0, "outbox_sent": 0, "processed_messages": 0}
+    assert res == {"events": 0, "runs": 0, "run_steps": 0, "audit": 0, "outbox_sent": 0, "processed_messages": 0, "pending_confirmations": 0}
     an_event(db, T0 - timedelta(days=40))
     hk.run_once(T0)
     assert hk.run_once(T0)["events"] == 0                        # the second run finds nothing left
@@ -145,7 +145,7 @@ def test_the_retention_settings_are_honoured(tmp_path):
     outbox.mark_sent(sent_kept, now=T0 - timedelta(days=1))
     processed.mark_once("telegram", "1", T0 - timedelta(days=2))
     res = hk.run_once(T0)
-    assert res == {"events": 1, "runs": 1, "run_steps": 0, "audit": 1, "outbox_sent": 1, "processed_messages": 1}
+    assert res == {"events": 1, "runs": 1, "run_steps": 0, "audit": 1, "outbox_sent": 1, "processed_messages": 1, "pending_confirmations": 0}
     assert outbox.get(sent_kept) is not None                         # 1 day old: outbox sent keeps 2 days
 
 
@@ -169,3 +169,32 @@ def test_a_naive_moment_is_refused_and_nothing_is_deleted(tmp_path):
     with pytest.raises(ValueError):
         hk.run_once(datetime(2026, 12, 19, 9, 0))
     assert count(db, "events") == 1
+
+
+def test_resolved_confirmations_are_pruned_by_runs_days_while_pending_and_unfinished_stay(tmp_path):
+    from assistantd.store.confirmations import ConfirmationRepo
+    db, outbox, processed, hk = built(tmp_path, events_days=1, audit_days=2, runs_days=3, outbox_sent_days=2,
+                                      processed_messages_days=1)
+    repo = ConfirmationRepo(db)
+    now = T0
+
+    def row(kind, expires, created):
+        return repo.create(kind=kind, def_type="manual", def_id="backup",
+                           payload={"script": "backup", "args": [], "chat_id": 1}, channel="telegram",
+                           user_id=1, created_at=created, expires_at=expires)
+
+    old_resolved = row("manual_run", now + timedelta(minutes=10), T0 - timedelta(days=10))
+    repo.claim(old_resolved, "denied", now=T0 - timedelta(days=10))
+    old_approved = row("manual_run", now + timedelta(minutes=10), T0 - timedelta(days=10))
+    repo.claim(old_approved, "approved", now=T0 - timedelta(days=10))
+    repo.finish(old_approved, now=T0 - timedelta(days=10))
+    old_unfinished = row("manual_run", now + timedelta(minutes=10), T0 - timedelta(days=10))
+    repo.claim(old_unfinished, "approved", now=T0 - timedelta(days=10))
+    old_pending = row("manual_run", now - timedelta(seconds=1), T0 - timedelta(days=10))
+    recent_resolved = row("manual_run", now + timedelta(minutes=10), T0 - timedelta(hours=1))
+    repo.claim(recent_resolved, "denied", now=T0 - timedelta(hours=1))
+
+    res = hk.run_once(T0)
+    assert res["pending_confirmations"] == 2            # old denied + old finished approved
+    left = db.conn.execute("SELECT id FROM pending_confirmations ORDER BY id").fetchall()
+    assert [r[0] for r in left] == [old_unfinished, old_pending, recent_resolved]
