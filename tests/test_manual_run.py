@@ -292,3 +292,14 @@ async def test_runner_returns_an_outcome_even_when_the_executor_raises(tmp_path)
     prepared_cmd, _ = r.script_command("backup", [])
     outcome = await r.run(prepared_cmd)
     assert outcome.ok is False and "ошибка запуска: RuntimeError" in outcome.error
+
+
+async def test_stop_units_stops_each_named_unit(monkeypatch):
+    stopped = []
+
+    async def fake_stop(unit):
+        stopped.append(unit)
+
+    monkeypatch.setattr(manual_run, "_stop_unit", fake_stop)
+    await manual_run.stop_units(["assistantd-manual-one", "assistantd-manual-two"])
+    assert stopped == ["assistantd-manual-one", "assistantd-manual-two"]

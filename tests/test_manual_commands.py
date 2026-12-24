@@ -663,6 +663,26 @@ async def test_handler_without_manual_wiring_answers_no_manual(tmp_path):
     assert s.confirmations.get(1) is None
 
 
+async def test_secret_like_script_name_is_redacted_in_confirmation_audit(tmp_path):
+    s = build(tmp_path)
+    secret_name = "s" * 40
+    doc = s.holder["policy"].model_dump()
+    doc["scripts"][secret_name] = {"path": SCRIPT, "timeout": "30s", "sandbox": {}}
+    s.holder["policy"] = PolicyConfig.model_validate(doc)
+    assert await send(s, 1, f"/run {secret_name}") is True
+    assert s.confirmations.get(1) is not None
+    assert await send(s, 2, callback_data="manual:deny:1") is True
+    rows = s.db.conn.execute(
+        "SELECT target, args_redacted_json, detail FROM audit_log ORDER BY id").fetchall()
+    assert len(rows) == 2
+    for target, args, detail in rows:
+        assert secret_name not in json.dumps([target, args, detail])
+        assert target == "***"
+    assert "***" in rows[1][1]                   # script name в args подтверждения тоже отредактирован
+    assert secret_name in texts(s)[0]            # пользователю в чат — его текст
+    assert s.executor.calls == []
+
+
 async def test_parse_error_and_unknown_name_do_not_leak_secrets_into_audit(tmp_path):
     s = build(tmp_path)
     secret = "S" * 40
