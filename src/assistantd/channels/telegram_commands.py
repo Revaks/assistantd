@@ -19,6 +19,7 @@ from ..manual_run import (
     split_run_arguments,
 )
 from ..reminders import InvalidReminderStateError, ReminderNotFoundError, Reminder, ReminderService
+from ..rules.engine import RuleEngine
 from ..store.confirmations import APPROVED, DENIED, EXPIRED, Confirmation, ConfirmationRepo
 from ..store.db import Database
 from ..store.outbox import OutboxRepo
@@ -38,6 +39,8 @@ USAGE = (
     "/status — состояние демона\n"
     "/reminders — активные напоминания\n"
     "/monitors — состояние мониторов\n"
+    "/rules [list|enable|disable <id>] — правила и их состояние\n"
+    "/runs [n] — последние запуски правил\n"
     "/remind in <интервал> <текст> — напомнить через интервал (30m, 2h, 1d)\n"
     "/remind at <дата и время> <текст> — напомнить в момент (2026-12-20T09:00)\n"
     "/cancel <№> — отменить напоминание\n"
@@ -47,6 +50,8 @@ USAGE = (
 )
 NO_REMINDERS = "Активных напоминаний нет."
 NO_MONITORS = "Мониторы не настроены."
+NO_RULES = "Правила не настроены."
+NO_RUNS = "Запусков пока нет."
 UNKNOWN_BUTTON = "Ошибка: не понял кнопку."
 NO_MANUAL = "Ошибка: ручное управление не настроено."
 BUTTON_RUN = "✅ Выполнить"
@@ -56,7 +61,8 @@ BUTTON_CANCEL = "❌ Отмена"
 @dataclass(frozen=True)
 class ParsedCommand:
     kind: Literal[
-        "status", "reminders", "monitors", "remind_in", "remind_at", "cancel", "help", "run", "sh", "unknown",
+        "status", "reminders", "monitors", "rules", "runs", "remind_in", "remind_at", "cancel", "help",
+        "run", "sh", "unknown",
     ]
     text: str = ""
     duration: str | None = None
@@ -93,6 +99,10 @@ def parse_command(text: str) -> ParsedCommand:
     if not word.startswith("/"):
         return ParsedCommand("unknown")
     command = word[1:].partition("@")[0].lower()      # /status@some_bot is /status
+    if command == "rules":
+        return ParsedCommand("rules", text=rest.strip())
+    if command == "runs":
+        return ParsedCommand("runs", text=rest.strip())
     if not rest and command in _PLAIN:
         return ParsedCommand(command)
     if not rest and command in _MANUAL:
@@ -224,6 +234,7 @@ class TelegramCommandHandler:
         manual: ManualRunner | None = None,
         audit: AuditLogger | None = None,
         monitors_provider: Callable[[], list[dict[str, Any]]] | None = None,
+        rules: RuleEngine | None = None,
     ) -> None:
         if manual is not None and (confirmations is None or audit is None):
             raise ValueError("manual control needs confirmations and audit")
@@ -240,6 +251,7 @@ class TelegramCommandHandler:
         self._manual = manual
         self._audit = audit
         self._monitors_provider = monitors_provider
+        self._rules = rules
         self._tasks: set[asyncio.Task[None]] = set()
 
     async def handle_update(
@@ -324,6 +336,10 @@ class TelegramCommandHandler:
             return _Reaction(self._listing(), False)
         if command.kind == "monitors":
             return _Reaction(self._monitors_listing(), False)
+        if command.kind == "rules":
+            return _Reaction(self._rules_command(command.text, user_id), False)
+        if command.kind == "runs":
+            return _Reaction(self._runs_listing(command.text), False)
         if command.kind in ("remind_in", "remind_at"):
             return _Reaction.of(self._create(command, now))
         if command.kind == "cancel":
@@ -371,6 +387,16 @@ class TelegramCommandHandler:
                                                  f"отложено на {minutes} мин"))
         except ValueError:                              # an id or a number of minutes that is not one
             pass
+        if len(parts) == 3 and parts[0] == "confirm" and parts[2] in ("approve", "deny"):
+            try:
+                confirmation_id = int(parts[1])
+            except ValueError:
+                return _Reaction(UNKNOWN_BUTTON, False)
+            if self._rules is None:
+                return _Reaction(UNKNOWN_BUTTON, False)
+            reply, wake = self._rules.confirm_decision(
+                confirmation_id, "approve" if parts[2] == "approve" else "deny", user_id=user_id, now=now)
+            return _Reaction(reply, wake)
         if len(parts) == 3 and parts[0] == "manual" and parts[1] in ("approve", "deny"):
             try:
                 confirmation_id = int(parts[2])
@@ -601,9 +627,10 @@ class TelegramCommandHandler:
         self._on_outbox()
 
     def _expire_overdue(self, now: datetime) -> None:
-        if self._confirmations is None or self._audit is None:
-            return
-        expire_overdue_confirmations(confirmations=self._confirmations, audit=self._audit, now=now)
+        if self._confirmations is not None and self._audit is not None:
+            expire_overdue_confirmations(confirmations=self._confirmations, audit=self._audit, now=now)
+        if self._rules is not None:
+            self._rules.expire_confirmations(now)
 
     def _listing(self) -> str:
         active = [reminder for status in ("pending", "notified") for reminder in self._reminders.list(status)]
@@ -632,4 +659,67 @@ class TelegramCommandHandler:
             lines.append(line)
         if len(monitors) > MAX_LISTED:
             lines.append(f"… и ещё {len(monitors) - MAX_LISTED}")
+        return "\n".join(lines)
+
+    def _rules_command(self, rest: str, user_id: int) -> str:
+        if self._rules is None:
+            return NO_RULES
+        parts = rest.split()
+        if not parts or parts == ["list"]:
+            return self._rules_listing()
+        if len(parts) == 2 and parts[0] in ("enable", "disable"):
+            rule_id = parts[1]
+            if parts[0] == "enable":
+                view = self._rules.rule_view(rule_id)
+                if view is not None and not view.get("enabled", True):
+                    return f"Ошибка: правило «{rule_id}» отключено в конфигурации (rules.yaml)."
+                ok = self._rules.enable_rule(rule_id, actor="user", actor_id=str(user_id))
+                return f"✅ Правило «{rule_id}» включено." if ok else f"Ошибка: правило «{rule_id}» не найдено."
+            ok = self._rules.disable_rule(rule_id, actor="user", actor_id=str(user_id))
+            return f"⏸ Правило «{rule_id}» отключено." if ok else f"Ошибка: правило «{rule_id}» не найдено."
+        return "Ошибка: /rules [list|enable|disable <id>]."
+
+    def _rules_listing(self) -> str:
+        if self._rules is None:
+            return NO_RULES
+        rules = self._rules.list_rules()
+        if not rules:
+            return NO_RULES
+        lines: list[str] = []
+        for item in rules[:MAX_LISTED]:
+            if not item.get("enabled", True):
+                status = "disabled(config)"
+            elif item.get("disabled"):
+                status = "disabled"
+                if item.get("disabled_reason"):
+                    status += f"({item['disabled_reason']})"
+            else:
+                status = "enabled"
+            lines.append(f"{item['id']}: {status}, mode={item.get('mode')}, "
+                         f"failures={item.get('consecutive_failures', 0)}")
+        if len(rules) > MAX_LISTED:
+            lines.append(f"… и ещё {len(rules) - MAX_LISTED}")
+        return "\n".join(lines)
+
+    def _runs_listing(self, rest: str) -> str:
+        if self._rules is None:
+            return NO_RUNS
+        limit = 10
+        text = rest.strip()
+        if text:
+            try:
+                limit = int(text)
+            except ValueError:
+                return "Ошибка: /runs [n], где n — число от 1 до 30."
+            if not 1 <= limit <= MAX_LISTED:
+                return f"Ошибка: n должно быть от 1 до {MAX_LISTED}."
+        runs = self._rules.list_runs(limit=limit)
+        if not runs:
+            return NO_RUNS
+        lines: list[str] = []
+        for run in runs:
+            line = f"{run['id'][:8]} [{run['status']}] {run['def_type']}:{run['def_id']}"
+            if run.get("error"):
+                line += f" — {' '.join(str(run['error']).split())}"
+            lines.append(line)
         return "\n".join(lines)

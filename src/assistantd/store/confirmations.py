@@ -132,18 +132,23 @@ class ConfirmationRepo:
         )
         return cursor.rowcount == 1
 
-    def overdue_pending(self, *, now: datetime) -> list[Confirmation]:
+    def overdue_pending(
+        self, *, now: datetime, kinds: tuple[str, ...] = MANUAL_KINDS,
+    ) -> list[Confirmation]:
+        placeholders = ", ".join("?" for _ in kinds)
         rows = self._db.conn.execute(
             "SELECT * FROM pending_confirmations WHERE status = 'pending' AND expires_at <= ? "
-            f"AND kind IN {_MANUAL_KINDS_SQL} ORDER BY id",
-            (format_utc(now),),
+            f"AND kind IN ({placeholders}) ORDER BY id",
+            (format_utc(now), *kinds),
         ).fetchall()
         return [_confirmation(row) for row in rows]
 
-    def unfinished_approved(self) -> list[Confirmation]:
+    def unfinished_approved(self, *, kinds: tuple[str, ...] = MANUAL_KINDS) -> list[Confirmation]:
+        placeholders = ", ".join("?" for _ in kinds)
         rows = self._db.conn.execute(
             "SELECT * FROM pending_confirmations WHERE status = 'approved' AND resolved_at IS NULL "
-            f"AND kind IN {_MANUAL_KINDS_SQL} ORDER BY id",
+            f"AND kind IN ({placeholders}) ORDER BY id",
+            kinds,
         ).fetchall()
         return [_confirmation(row) for row in rows]
 

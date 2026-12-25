@@ -111,3 +111,17 @@ class AuditLogger:
             "(ts, actor, actor_id, action, target, args_redacted_json, result, detail, run_id) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (format_utc(self._now()), actor, actor_id, action, target, redacted, result, detail, run_id))
+
+    def tail(self, limit: int = 50) -> list[dict[str, Any]]:
+        """The newest `limit` audit rows, newest first, as JSON-ready objects."""
+        rows = self._db.conn.execute(
+            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [
+            {
+                "id": row["id"], "ts": row["ts"], "actor": row["actor"], "actor_id": row["actor_id"],
+                "action": row["action"], "target": row["target"],
+                "args": json.loads(row["args_redacted_json"] or "{}"),
+                "result": row["result"], "detail": row["detail"], "run_id": row["run_id"],
+            }
+            for row in rows
+        ]

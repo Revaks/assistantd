@@ -42,7 +42,7 @@ npm test        # Vitest: 22 selftest-кейса, HTTP API /api/rpc, policy, р�
 
 `ASSISTANTD_RPC_URL` — адрес HTTP-сервера Python-демона (`network.http` в его `policy.yaml`: `enabled: true`, `bind: 127.0.0.1`, порт, `allowed_cidrs: ["127.0.0.1/32"]`, `token_file: secrets/api_token`). Панель добавляет к базовому URL путь `/rpc` (`POST /rpc`, заголовок `Authorization: Bearer <ASSISTANTD_RPC_TOKEN>`); полный URL с `/rpc` тоже принимается. Токен читается из `token_file` демона и задаётся на сервере панели — в браузер он не попадает.
 
-В режиме демона панель проксирует в Python-демон методы `reminders.add|list|done|snooze|cancel`, `system.status`, `doctor`, `config.reload`. Параметры и ответы адаптируются: `reminders.list` принимает `status` (кроме `all`), `limit` и `search` применяются на стороне панели; `after` → `in` (и для `reminders.snooze` тоже); `id`/`minutes` приводятся к целым, как во встроенном ядре; `at` в прошлом отклоняется (паритет с ядром; часы панели и демона предполагаются синхронными — одна машина); ответы `reminders.add`/`reminders.list` переводятся в `dueAt`/`createdBy`/`snoozeCount` (`done`/`snooze`/`cancel` возвращают `{ok: true}` как есть), `doctor` `{checks: [...]}` → массив, `system.status` → снимок панели, `config.reload` → `{reloaded, config_hash, hash}`. Ошибки Python `-32002`/`-32003` (invalid state / config) сохраняют код и получают в панели подписи `INVALID_STATE`/`CONFIG_ERROR`. Методы мониторов `monitors.list|get` доступны в API демона, но веб-панель их пока не использует. Остальные методы стенда (`outbox.list`, `outbox.retry`, `audit.list`, `config.get/apply`, `system.methods/paths/probe/fault/simulate/alert/shutdown/api_token`, `housekeeping.run`, `events.list`) Python-демон пока не предоставляет — панель отвечает `-32601` с явным текстом. `system.selftest` выполняется локально (проверка TS-ядра панели). SSE-событий от Python-демона нет, поэтому в режиме демона панель опрашивает статус и списки каждые 5 с.
+В режиме демона панель проксирует в Python-демон методы `reminders.add|list|done|snooze|cancel`, `system.status`, `doctor`, `config.reload`. Параметры и ответы адаптируются: `reminders.list` принимает `status` (кроме `all`), `limit` и `search` применяются на стороне панели; `after` → `in` (и для `reminders.snooze` тоже); `id`/`minutes` приводятся к целым, как во встроенном ядре; `at` в прошлом отклоняется (паритет с ядром; часы панели и демона предполагаются синхронными — одна машина); ответы `reminders.add`/`reminders.list` переводятся в `dueAt`/`createdBy`/`snoozeCount` (`done`/`snooze`/`cancel` возвращают `{ok: true}` как есть), `doctor` `{checks: [...]}` → массив, `system.status` → снимок панели, `config.reload` → `{reloaded, config_hash, hash}`. Ошибки Python `-32002`/`-32003` (invalid state / config) сохраняют код и получают в панели подписи `INVALID_STATE`/`CONFIG_ERROR`. Методы `monitors.list|get`, `rules.list|enable|disable`, `runs.list|get`, `audit.tail` доступны в API демона, но веб-панель их пока не использует. Остальные методы стенда (`outbox.list`, `outbox.retry`, `audit.list`, `config.get/apply`, `system.methods/paths/probe/fault/simulate/alert/shutdown/api_token`, `housekeeping.run`, `events.list`) Python-демон пока не предоставляет — панель отвечает `-32601` с явным текстом. `system.selftest` выполняется локально (проверка TS-ядра панели). SSE-событий от Python-демона нет, поэтому в режиме демона панель опрашивает статус и списки каждые 5 с.
 
 В режиме демона проверка `ASSISTANTD_WEB_TOKEN` fail-closed: если переменная не задана или короче 32 символов, POST-вызовы панели (`/api/control`) отклоняются, а `GET /api/control` и SSR-загрузка страницы отдают только транспортные метаданные (`mode`, транспорт, URL/сокет) без данных демона — состояние, счётчики и config hash приходят лишь после ввода токена (панель передаёт его заголовком `x-assistantd-token`). Встроенное хранилище в этом режиме (память процесса) держит только policy и аудит HTTP-панели; список напоминаний в SSR-загрузке пуст — клиент получает его после ввода токена веб-панели.
 
@@ -91,7 +91,7 @@ ln -sf "$PWD/.venv/bin/assistantd" ~/.local/bin/assistantd   # туда смот
 
 Пути (XDG):
 
-* конфиг: `$XDG_CONFIG_HOME/assistantd/` (по умолчанию `~/.config/assistantd/`): `policy.yaml`, `monitors.yaml` (необязателен; без него мониторов нет); токены — `secrets/api_token` и `secrets/telegram_token`, оба 0600;
+* конфиг: `$XDG_CONFIG_HOME/assistantd/` (по умолчанию `~/.config/assistantd/`): `policy.yaml`, `monitors.yaml`, `rules.yaml` (необязательны; без них мониторов/правил нет); токены — `secrets/api_token` и `secrets/telegram_token`, оба 0600;
 * данные: `$XDG_DATA_HOME/assistantd/state.db` (каталог 0700, файл 0600);
 * сокет: `$XDG_RUNTIME_DIR/assistantd/control.sock` (каталог 0700, сокет 0600, подключаться может только тот же UID).
 
@@ -124,11 +124,16 @@ CLI (`assistant`) говорит с демоном через сокет; код
 .venv/bin/assistant reminders snooze 3 10
 .venv/bin/assistant reminders cancel 3
 .venv/bin/assistant monitors
+.venv/bin/assistant rules
+.venv/bin/assistant rules enable disk-cleanup
+.venv/bin/assistant rules disable disk-cleanup
+.venv/bin/assistant runs [ID] [--limit N]
+.venv/bin/assistant audit [--limit N]
 .venv/bin/assistant reload
 .venv/bin/assistant doctor
 ```
 
-Telegram-команды состояния: `/status`, `/reminders`, `/monitors` (список мониторов и их статусов), `/help`. Ручное управление из Telegram (спека §10.2, уровни 2–3; секция `telegram.manual` в `policy.yaml`):
+Telegram-команды состояния: `/status`, `/reminders`, `/monitors`, `/rules` (`/rules enable|disable <id>`), `/runs [n]`, `/help`. Ручное управление из Telegram (спека §10.2, уровни 2–3; секция `telegram.manual` в `policy.yaml`):
 
 * `/run <имя> [аргументы…]` — запуск allowlist-скрипта из `policy.scripts` (скрипты приоритетнее jobs; аргументы разбираются `shlex.split(posix=True)` без shell, ≤ 32 аргументов по 4096 символов); `/sh <команда>` — произвольная shell-команда, только при `telegram.manual.shell.enabled: true` (по умолчанию выключена: `timeout: 60s`, `max_output: 4096`).
 * По умолчанию (`telegram.manual.confirm: true`) обе команды требуют подтверждения inline-кнопками «✅ Выполнить» / «❌ Отмена» (`manual:approve:<id>` / `manual:deny:<id>`, срок `defaults.confirmation_timeout` = 10m); кнопка принимается только тем же `user_id` в том же личном чате, повторный клик/approve после истечения не запускают команду повторно. `confirm: false` запускает сразу (всё равно с аудитом `requested`).
@@ -183,6 +188,77 @@ Telegram-команды состояния: `/status`, `/reminders`, `/monitors`
 - **Просмотр**: `assistant monitors` (строки `id [status] value=… error=…`), RPC `monitors.list` / `monitors.get {id}`, Telegram `/monitors`. `system.status` считает `active_alerts` как число мониторов в `warn|crit|unknown`.
 - **Doctor**: если в `monitors.yaml` есть `journal_errors`, `temperature`/`battery`, `ping_check`, `tailscale_status`, к обычным проверкам добавляются `journal` (доступ к journalctl `--system`/`--user`, в том числе по stderr-предупреждению), `sensors` (сенсоры температуры/батареи), `ping` (запуск ping на loopback) и `tailscale` (CLI и `BackendState`). Секреты в summary/деталях/URL (ключи вида `api_key=…`, `refresh_token=…`, `client_secret=…`, `password=…`, `token=…`, `secret=…`, `Authorization: Basic/Bearer …`, userinfo в URL и т.п.) редактируются (`***`); обычные id мониторов, пути и имена юнитов в summary/деталях/параметрах/выдаче сохраняются (в сырых текстах ошибок внешних команд длинные токеноподобные подстроки могут редактироваться).
 - **Зависимости**: `psutil` и `httpx` входят в зависимости пакета; `journalctl`, `ping` и `tailscale` вызываются без shell из `PATH` (для tailscale путь настраивается `network.tailscale.bin`).
+
+## Правила и автореакции (rules.yaml)
+
+Файл `rules.yaml` лежит рядом с `policy.yaml`; если его нет — правил нет. Правила перебираются в порядке загрузки. Событие — `monitor.state_changed`; `when.match` требует точного равенства JSON-значений (булево не равно числу, вложенные `details` сравниваются рекурсивно).
+
+```yaml
+rules:
+  - id: disk-cleanup
+    mode: auto                      # auto | confirm | dry_run
+    when:
+      event: monitor.state_changed
+      match: {monitor_id: disk-root, state: crit}
+    limits: {max_runs: 2, per: 1h, max_consecutive_failures: 3}
+    timeout: 10m                    # общий таймаут цепочки (по умолчанию defaults.chain_timeout)
+    steps:
+      - name: notify-start
+        tool: notify
+        args: {severity: warning, text: "Диск {event.value}% — запускаю очистку"}
+      - name: cleanup
+        tool: run_script
+        args: {name: cleanup, timeout: 120s}
+      - name: notify-done
+        tool: notify
+        args: {text: "Очистка завершена (код {steps.cleanup.exit_code})"}
+```
+
+Скрипт `cleanup` из примера должен быть описан в `policy.yaml` (иначе загрузка правил вернёт `unknown script 'cleanup'`):
+
+```yaml
+scripts:
+  cleanup:
+    path: scripts/cleanup.sh
+    timeout: 120s
+    sandbox:
+      read_write_paths: ["/tmp"]
+      memory_max: 256M
+      cpu_quota: "50%"
+```
+
+Поля правила: `enabled` (true), `mode` (auto), `when.event` (`monitor.state_changed`), `when.match` (поля события: `monitor_id`, `state`, `previous_state`, `value`, `summary`, `details`, `ts`), `limits` (`max_runs` из `defaults.rule_max_runs`=5, `per` из `defaults.rule_per`=1h, `max_consecutive_failures` из `defaults.rule_max_consecutive_failures`=3), `timeout` (из `defaults.chain_timeout`=10m), `steps` (1..20). `id` — `^[a-z][a-z0-9_-]{1,63}$`, уникален. Шаги: `name?` (`^[a-z][a-z0-9_-]*$`, уникально; без имени — `step_1`, `step_2`, …), `tool`, `args`, `on_error: stop|continue` (stop). Длительности в `policy.yaml` ограничены 10 годами.
+
+Шаблоны `args` (проверяются при загрузке, при выполнении ошибка рендера = ошибка шага; фигурные скобки в литералах не используются, format specs/conversions запрещены):
+- `{event.<поле>}` — поле события; словари (например, `{event.details}`) подставляются детерминированным JSON;
+- `{definition.id}`, `{definition.type}` (`rule`);
+- `{steps.<имя>.<поле>}` — только для более ранних шагов; поля `status`, `exit_code`, `stdout_tail`, `stderr_tail`, `error`, `duration_ms`.
+
+Инструменты:
+- `notify`: `text` (обязателен, обрезается до 4096 символов), `severity: info|warning|critical` (info), `channels?: [telegram, desktop]` (по умолчанию все включённые). Только ставит запись в outbox; ошибка канала не делает шаг failed.
+- `run_script`: `name` (обязателен, из `policy.scripts`), `args?` (≤ 32 строк, каждая ≤ 4096 символов), `timeout?` (≤ `policy.scripts.<name>.timeout`). Запуск через `systemd-run --user` в песочнице скрипта (`NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`, `ReadWritePaths`, `MemoryMax`, `CPUQuota`, `RuntimeMaxSec`), рабочий каталог — каталог скрипта; хвосты stdout/stderr сохраняются до `defaults.step_max_output_bytes`; ненулевой код/таймаут — ошибка шага. `PrivateTmp=yes` скрывает системные `/tmp` и `/var/tmp` внутри юнита, поэтому каталог конфигурации и скрипты не должны лежать под ними (иначе `systemd-run` завершится ошибкой 226/NAMESPACE).
+- `systemctl`: `unit`, `action: start|stop|restart`, `scope?: system|user` (system). Пара `(unit, action, scope)` обязана быть в `policy.systemctl`; при `sudo: true` выполняется `sudo -n /usr/bin/systemctl <action> <unit>` (для `scope: user` — `systemctl --user`), нужен узкий sudoers-файл, например:
+  ```
+  assistant ALL=(root) NOPASSWD: /usr/bin/systemctl restart nginx.service, /usr/bin/systemctl start nginx.service
+  ```
+  Неразрешённые скрипты/юниты отклоняются ещё при загрузке конфигурации; при reload, убравшем разрешение, шаг падает с ошибкой.
+
+Обработка события:
+1. Включённые правила с совпавшим `when.match` перебираются по порядку; проверки идут в порядке: breaker (`definition_state.disabled`), лимит частоты, дедупликация `rule:{id}:{event_id}`, уже активный run (`queued`/`running`).
+2. Лимит — скользящее окно по `runs.started_at` (учитываются только реально запущенные runs; `dry_run` и `cancelled` не считаются). Превышение: запуск не создаётся, аудит `rule.rate_limited` (result `rate_limited`), одно warning-уведомление на окно (dedup по `rule_id` + начало окна и каналу).
+3. `mode: dry_run` или `defaults.dry_run: true` — создаётся run `dry_run` и шаги `dry_run` с отрендеренными args, без выполнения и внешних действий; аудит `rule.dry_run`.
+4. `mode: confirm` — создаётся `pending_confirmations` (`kind = rule`, `def_type = rule`) со сроком `defaults.confirmation_timeout` (10m), отпечатком правила `rule_hash` в payload и сообщением в Telegram с кнопками «✅ Выполнить»/«❌ Отмена» (`confirm:<id>:approve|deny`). Approve создаёт run `queued` после перепроверки: правило ещё существует/включено и не изменилось после запроса (смена шагов или `mode` даёт `denied`/`rule_changed` — запросите подтверждение заново), не отключено breaker, нет дубликата, не превышен лимит частоты и нет уже активного run этого правила; если включён `defaults.dry_run` — создаётся `dry_run`. `resolved_at` у `approved` остаётся NULL до завершения run (executor выставляет его атомарно с фиксацией результата; для мгновенного `dry_run` — сразу). Deny/истечение/недоступность Telegram/отказ при approve создают run `cancelled` и аудит. Просроченные `pending` гасятся при нажатии, при входящих обновлениях Telegram, при старте и watchdog-циклом; активные `approved` с идущим run эти проверки не трогают. Если Telegram не настроен — fail-closed: `cancelled` + аудит `rule.confirm_unavailable`.
+5. `mode: auto` — создаётся run `queued` с закреплённым `rule_hash`; executor забирает его из FIFO-очереди (пул 4 воркера).
+
+Выполнение: перед каждым шагом рендерятся args; шаг пишет строку в `run_steps` и запись в `audit_log` (actor `rule`, actor_id = id правила, action `rule.<tool>`, run_id). Перед началом run executor заново сверяет текущие конфигурацию и policy: закреплённый `rule_hash` не совпал с текущим определением (reload после постановки в очередь, включая подтверждённый run) — `cancelled`, error `rule changed`, аудит `rule.rule_changed` (detail `rule_changed`), шаги не создаются; `defaults.dry_run` или `mode: dry_run` превращают queued run в `dry_run` (рендер шагов, без действий и уведомлений, `started_at` очищается); правило, выключенное в `rules.yaml`, отменяет run (`cancelled`, error `rule disabled`, аудит `rule.disabled_skip`); открытый breaker — `cancelled`, error `breaker_open`, аудит `rule.breaker_open`; связанное подтверждение при этом получает `resolved_at`. `on_error: stop` — оставшиеся шаги `skipped`, run `failed`; `on_error: continue` — выполнение продолжается, run `failed`, если упал хотя бы один шаг. Общий таймаут (включая истёкший на границе шагов) прерывает активный шаг (для `run_script` юнит останавливается), остальные шаги `skipped`, run `failed` с `error = "timeout"` и учитывается breaker. Неожиданная ошибка воркера помечает run `failed` (`internal error: <тип>`), незавершённые шаги — `failed`, пишет аудит `rule.executor_error`, обновляет breaker и не убивает воркер; если полная запись аварии не удалась, выполняется минимальная фиксация `failed` с аудитом и логом. Run, бывший `queued`/`running` при падении/остановке демона, при старте помечается `interrupted` (шаги без завершения — `failed`/`interrupted`), отправляется алерт; подтверждение с таким run становится `expired` (`interrupted`) с аудитом и сообщением в чат; автоповтора нет.
+
+Breaker: при `failed` `consecutive_failures += 1`, при `succeeded` — сброс в 0; при достижении `max_consecutive_failures` правило отключается (`definition_state.disabled = 1`, причина `consecutive_failures`), уходит critical-уведомление и аудит `rule.breaker_opened`; события по нему пропускаются с аудитом `rule.breaker_open`. Включить обратно может только `assistant rules enable <id>` / `/rules enable <id>` / API `rules.enable` (сбрасывает счётчик и disabled); reload конфигурации отключённое правило не включает. Если правило выключено в самом `rules.yaml` (`enabled: false`), команда включения отклоняется (API `-32002`, Telegram/CLI сообщают об ошибке) — нужно изменить `rules.yaml` и сделать reload. `rules disable` отключает правило вручную (причина `manual`).
+
+Просмотр и управление:
+- API: `rules.list`, `rules.enable {id}`, `rules.disable {id}`, `runs.list {limit?, def_type?, def_id?}`, `runs.get {id}` (со шагами), `audit.tail {limit?}` (новые сначала).
+- CLI: `assistant rules [list]`, `assistant rules enable|disable <id>`, `assistant runs [ID] [--limit N]`, `assistant audit [--limit N]`.
+- Telegram: `/rules` (`/rules enable|disable <id>`), `/runs [n]` (n от 1 до 30, по умолчанию 10).
+- Статусы run: `queued`, `running`, `succeeded`, `failed`, `interrupted`, `dry_run`, `cancelled`; шагов: `succeeded`, `failed`, `skipped`, `dry_run`. Аудит: `rule.queued`, `rule.dry_run`, `rule.confirm_requested|approved|denied|expired|unavailable`, `rule.rate_limited`, `rule.breaker_open|opened`, `rule.disabled_skip`, `rule.rule_changed`, `rule.executor_error`, `rule.already_running`, `rule.dedup_skipped`, `rule.notify|run_script|systemctl`, `rule.enable|disable`.
 
 ## Чего здесь сознательно нет
 

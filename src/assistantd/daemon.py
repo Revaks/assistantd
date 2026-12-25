@@ -9,7 +9,7 @@ import os
 import shutil
 import signal
 import stat
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,7 @@ from .channels.telegram_commands import (
 )
 from .channels.unix_server import UnixRpcServer
 from .config.loader import ConfigError, ConfigLoader, ConfigSnapshot
+from .executor.service import RunExecutor
 from .housekeeping import Housekeeping
 from .logging_setup import configure_logging
 from .monitors import checks as monitor_checks
@@ -38,14 +39,17 @@ from .outbox_sender import OutboxSender
 from .paths import DataPaths
 from .reminders import ReminderService
 from .rpc import RpcDispatcher
+from .rules.engine import RuleEngine
 from .scheduler import Scheduler
 from .manual_run import ManualRunner, stop_units
 from .store.confirmations import ConfirmationRepo
 from .store.db import Database
+from .store.definitions import DefinitionStateRepo
 from .store.meta import MetaRepo
 from .store.outbox import OutboxRepo
 from .store.processed import ProcessedRepo
 from .store.reminders import ReminderRepo
+from .store.runs import RunRepo
 from .systemd_notify import sd_notify
 from .timeutil import format_utc, utc_now
 
@@ -106,11 +110,13 @@ class Daemon:
         outbox_transports: Mapping[str, OutboxTransport] | None = None,
         notify: Callable[[str], None] | None = None,
         manual_runner: ManualRunner | None = None,
+        rule_execute: Callable[..., Awaitable[Any]] | None = None,
     ) -> None:
         self._paths = paths
         self._injected = dict(outbox_transports or {})
         self._notify = notify if notify is not None else sd_notify
         self._manual_runner = manual_runner          # tests inject one with a fake executor
+        self._rule_execute = rule_execute            # tests inject a fake run_script/systemctl executor
 
         self._loader: ConfigLoader | None = None
         self._snapshot: ConfigSnapshot | None = None
@@ -121,6 +127,8 @@ class Daemon:
         self._outbox_repo: OutboxRepo | None = None
         self._reminders: ReminderService | None = None
         self._monitors: MonitorService | None = None
+        self._rules: RuleEngine | None = None
+        self._executor: RunExecutor | None = None
         self._bus: EventBus | None = None
         self._outbox_sender: OutboxSender | None = None
         self._scheduler: Scheduler | None = None
@@ -257,6 +265,18 @@ class Daemon:
             desktop_enabled=lambda: self._desktop_enabled,
             telegram_enabled=lambda: self._telegram_on(),
             on_outbox=self._wake_outbox, bus=self._bus)
+        runs, definitions = RunRepo(self._db), DefinitionStateRepo(self._db)
+        self._executor = RunExecutor(
+            db=self._db, snapshot_provider=lambda: self._snapshot, outbox=self._outbox_repo,
+            audit=self._audit, config_dir=self._paths.config_dir, runs=runs, definitions=definitions,
+            desktop_enabled=lambda: self._desktop_enabled, telegram_enabled=lambda: self._telegram_on(),
+            on_outbox=self._wake_outbox, execute=self._rule_execute)
+        self._rules = RuleEngine(
+            db=self._db, snapshot=self._snapshot, outbox=self._outbox_repo, audit=self._audit,
+            confirmations=ConfirmationRepo(self._db), runs=runs, definitions=definitions,
+            desktop_enabled=lambda: self._desktop_enabled, telegram_enabled=lambda: self._telegram_on(),
+            on_outbox=self._wake_outbox, on_run=self._wake_executor)
+        self._bus.subscribe(self._rules.handle_event)
 
     async def _reconcile(self, now: datetime, was_unclean: bool) -> None:
         interrupted = self._interrupt_unfinished(now)
@@ -276,7 +296,9 @@ class Daemon:
             recovered = recover_confirmations(
                 confirmations=confirmations, audit=self._audit,
                 outbox=self._outbox_repo, now=now)
-        if recovered["expired"] or recovered["interrupted"]:
+        rules_expired = self._rules.expire_confirmations(now)
+        rules_interrupted = self._rules.interrupt_confirmations(now)
+        if recovered["expired"] or recovered["interrupted"] or rules_expired or rules_interrupted:
             self._wake_outbox()
 
     def _interrupt_unfinished(self, now: datetime) -> int:
@@ -309,9 +331,9 @@ class Daemon:
             db=self._db, reminders=self._reminders, outbox=self._outbox_repo, processed=self._processed_repo,
             allowed_user_ids=set(policy.allowed_user_ids),
             status_provider=lambda: self._api.status_summary(),
-            on_change=self._wake_scheduler, on_outbox=self._wake_outbox,
+            on_change=self._wake_change, on_outbox=self._wake_outbox,
             confirmations=ConfirmationRepo(self._db), manual=runner, audit=self._audit,
-            monitors_provider=lambda: self._monitors.views())
+            monitors_provider=lambda: self._monitors.views(), rules=self._rules)
         channel = TelegramChannel(token=self._telegram_token, allowed_user_ids=set(policy.allowed_user_ids),
                                   handler=handler, meta=self._meta)
         self._telegram_handler, self._telegram = handler, channel
@@ -322,7 +344,7 @@ class Daemon:
         api = Api(version=__version__, started_at=self._started_at, loader=self._loader, db=self._db,
                   reminders=self._reminders, outbox=self._outbox_repo, audit=self._audit,
                   status_extra=self._channels_status, reload_config=self.reload_config,
-                  doctor_checks=self.run_doctor, monitors=self._monitors)
+                  doctor_checks=self.run_doctor, monitors=self._monitors, rules=self._rules)
         api.register(dispatcher)
         self._dispatcher, self._api = dispatcher, api
         self._unix_server = UnixRpcServer(self._paths.socket_path, dispatcher)
@@ -349,6 +371,7 @@ class Daemon:
         self._scheduler = Scheduler([self._reminders, self._monitors], now=utc_now)
         self._scheduler_task = asyncio.create_task(self._scheduler.run())
         self._outbox_task = asyncio.create_task(self._outbox_sender.run())
+        self._executor.start()
         if self._telegram is not None:
             await self._telegram.start()
         self._housekeeping_task = asyncio.create_task(self._housekeeping_loop())
@@ -362,6 +385,14 @@ class Daemon:
     def _wake_outbox(self) -> None:
         if self._outbox_sender is not None:
             self._outbox_sender.wake()
+
+    def _wake_executor(self) -> None:
+        if self._executor is not None:
+            self._executor.wake()
+
+    def _wake_change(self) -> None:
+        self._wake_scheduler()
+        self._wake_executor()
 
     # --- notices -------------------------------------------------------------
 
@@ -439,6 +470,9 @@ class Daemon:
         if self._monitors is not None:                   # monitor checks run outside the scheduler loop
             remaining = max(0.0, SHUTDOWN_GRACE - (asyncio.get_running_loop().time() - started))
             await self._monitors.stop(remaining)
+        if self._executor is not None:
+            remaining = max(0.0, SHUTDOWN_GRACE - (asyncio.get_running_loop().time() - started))
+            await self._executor.stop(remaining)
         periodic = [task for task in (self._housekeeping_task, self._watchdog_task) if task is not None]
         for task in periodic:
             task.cancel()
@@ -514,6 +548,8 @@ class Daemon:
             self._outbox_sender.stop()
         if self._monitors is not None:
             await self._monitors.stop()
+        if self._executor is not None:
+            await self._executor.stop()
         if self._telegram is not None:
             try:
                 await self._telegram.stop()
@@ -548,6 +584,7 @@ class Daemon:
             raise
         self._snapshot = snapshot
         self._monitors.reload(snapshot, utc_now())
+        self._rules.reload(snapshot)
         self._wake_scheduler()
         old_desktop_enabled = self._desktop_enabled
         self._apply_snapshot_flags(snapshot)
@@ -695,11 +732,14 @@ class Daemon:
 
     def _expire_manual_confirmations(self) -> None:
         try:
+            now = utc_now()
             with self._db.transaction():
                 expire_overdue_confirmations(
-                    confirmations=ConfirmationRepo(self._db), audit=self._audit, now=utc_now())
+                    confirmations=ConfirmationRepo(self._db), audit=self._audit, now=now)
+            if self._rules is not None:
+                self._rules.expire_confirmations(now)
         except Exception:
-            log.exception("assistantd: the overdue manual confirmations could not be expired")
+            log.exception("assistantd: the overdue confirmations could not be expired")
 
     # --- doctor --------------------------------------------------------------
 
