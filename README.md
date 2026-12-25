@@ -1,12 +1,12 @@
 # assistantd
 
-Локальный автономный ассистент для Linux: напоминания и таймеры, мониторинг диска/памяти/сервисов/сети с алертами, уведомления в Telegram и на рабочий стол, управление из Telegram (включая ручной запуск allow-list скриптов и ad-hoc shell за явным флагом), JSON-RPC API по Unix-сокету и HTTP и веб-панель. Демон работает от обычного пользователя, без sudo; секреты не попадают в логи, аудит и сообщения об ошибках.
+Локальный автономный ассистент для Linux: напоминания и таймеры, мониторинг диска/памяти/сервисов/сети с алертами, правила автореакций (уведомления, allow-list скрипты и действия с systemd-юнитами по событиям), уведомления в Telegram и на рабочий стол, управление из Telegram (включая ручной запуск allow-list скриптов и ad-hoc shell за явным флагом), JSON-RPC API по Unix-сокету и HTTP и веб-панель. Демон работает от обычного пользователя, без sudo; секреты не попадают в логи, аудит и сообщения об ошибках.
 
 Источник истины по контрактам — [спецификация](docs/superpowers/specs/2026-12-19-local-assistant-design.md) и [план Этапа 1](docs/superpowers/plans/2026-12-19-local-assistant-stage1.md). Подробные инструкции по запуску и настройке — [RUNNING.md](RUNNING.md).
 
 ## Что уже реализовано
 
-### Python-демон (`src/assistantd/`) — Этап 1 полностью, Этап 2 (мониторинг)
+### Python-демон (`src/assistantd/`) — Этапы 1–3 (напоминания, мониторинг, правила)
 
 - **Конфигурация** `policy.yaml` и `monitors.yaml` (`$XDG_CONFIG_HOME/assistantd/`): pydantic v2, `extra=forbid`, проверка перекрёстных ссылок и путей скриптов; `reload` по `SIGHUP` и `config.reload` с last-known-good и критическим алертом при ошибке.
 - **Хранилище**: SQLite (12 таблиц из §6.2, WAL, версионированные миграции, файл 0600, каталог 0700), ежедневная retention-очистка (`housekeeping`).
@@ -15,11 +15,12 @@
 - **Telegram-канал**: long polling (aiogram), строгий allowlist `user_id`, только личные чаты, дедупликация `update_id`, токен из `secrets/telegram_token` (0600). Команды: `/status`, `/reminders`, `/monitors`, `/remind in|at …`, `/cancel <id>`, `/run …`, `/sh …`, `/help`.
 - **Ручное управление из Telegram (уровни 2–3)** — см. ниже.
 - **Мониторинг и алерты (Этап 2)** — см. ниже.
+- **Правила и автореакции (Этап 3)** — см. ниже.
 - **JSON-RPC API**:
   - Unix-сокет `$XDG_RUNTIME_DIR/assistantd/control.sock` (0600, каталог 0700, проверка UID через `SO_PEERCRED`, JSON-RPC 2.0 построчно, пакеты);
   - HTTP `POST /rpc` (опционально, `network.http`): bearer-токен из `secrets/api_token` (0600, ≥ 32 байт), allowlist CIDR по реальному IP соединения, лимит неудачных попыток (`429`), тело до 1 МиБ (`413`), по умолчанию выключен;
-  - методы: `system.status`, `reminders.add|list|done|snooze|cancel`, `monitors.list|get`, `config.reload`, `doctor`.
-- **CLI `assistant`** (через Unix-сокет): `status`, `remind TEXT (--in DUR | --at TS)`, `reminders list|done|snooze|cancel`, `monitors`, `reload`, `doctor`; коды выхода 0 / 1 / 2.
+  - методы: `system.status`, `reminders.add|list|done|snooze|cancel`, `monitors.list|get`, `rules.list|enable|disable`, `runs.list|get`, `audit.tail`, `config.reload`, `doctor`.
+- **CLI `assistant`** (через Unix-сокет): `status`, `remind TEXT (--in DUR | --at TS)`, `reminders list|done|snooze|cancel`, `monitors`, `rules [list|enable|disable]`, `runs [ID] [--limit N]`, `audit [--limit N]`, `reload`, `doctor`; коды выхода 0 / 1 / 2.
 - **Жизненный цикл**: `daemon.lock` (один экземпляр, отказ под root), стартовая сверка (§12.1: прерванные runs, просроченные напоминания, восстановление подтверждений и кандидатов дебаунса мониторов), `sd_notify` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`), корректная остановка, JSON-логи, `doctor` (8 базовых проверок + `journal`/`sensors`/`ping`/`tailscale`, если настроены соответствующие мониторы).
 - **Аудит**: все действия и отказы политики в `audit_log`, секреты редактируются (`***`); reload мониторов пишет `monitor.removed`/`monitor.reset`.
 
@@ -31,6 +32,15 @@
 - **Reload**: мониторы с тем же `id` и `type` сохраняют состояние и расписание; новый `id` стартует с чистого состояния; изменённый `type` сбрасывает состояние с аудитом `monitor.reset` (как и очистка устаревшей строки при старте); удалённые удаляются из `monitor_state` (аудит `monitor.removed`), история событий остаётся. Все мониторы проверяются сразу при старте.
 - **Просмотр**: `assistant monitors`, `monitors.list` / `monitors.get {id}` по API, `/monitors` в Telegram.
 - **Зависимости**: `psutil` (память, температура, батарея) и `httpx` (HTTP-проверки) — ставятся с пакетом; для `journal_errors` нужен доступ к journald, для `ping_check` — `ping` с правами на ICMP (иначе проверка уходит в `unknown` с подсказкой использовать `tcp_check`), для `tailscale_status` — CLI `tailscale` (`network.tailscale.bin`, по умолчанию `tailscale`).
+
+### Правила и автореакции (Этап 3)
+
+- **`rules.yaml`** (рядом с `policy.yaml`): правила с `when.event: monitor.state_changed` и точным `when.match` по полям события (`monitor_id`, `state`, `previous_state`, `value`, `summary`, `details`, `ts`), режимами `auto | confirm | dry_run`, лимитами (`max_runs`, `per`, `max_consecutive_failures`), общим `timeout` и цепочкой до 20 шагов.
+- **Инструменты**: `notify` (outbox с `severity` и выбором каналов), `run_script` (скрипт из `policy.scripts` в песочнице `systemd-run --user`: `ProtectSystem=strict`, `ReadWritePaths`, `MemoryMax`, `CPUQuota`, `RuntimeMaxSec`, вывод хвостами до `step_max_output_bytes`), `systemctl` (только пары из allowlist `policy.systemctl`, `sudo -n /usr/bin/systemctl …` при `sudo: true`). Шаблоны `{event.<поле>}`, `{definition.id|type}`, `{steps.<имя>.<поле>}` проверяются при загрузке (жёсткий whitelist корней и полей, только прошлые шаги).
+- **Исполнитель**: пул 4 FIFO-воркеров; `on_error: stop|continue`; общий таймаут цепочки прерывает активный шаг и помечает оставшиеся `skipped`; `notify` не блокирует цепочку; каждый шаг пишется в `run_steps` и `audit_log`; прерванные рестартом runs помечаются `interrupted` с алертом.
+- **Предохранители**: скользящий лимит запусков по `runs.started_at` (dry-run и cancelled не считаются; уведомление не чаще раза на окно), дедупликация `rule:{id}:{event_id}`, пропуск при уже активном run, circuit breaker по `max_consecutive_failures` (critical-уведомление, `definition_state.disabled`), возврат только `rules enable`; reload не сбрасывает breaker.
+- **Режимы**: `dry_run` (или `defaults.dry_run: true`) записывает run/шаги `dry_run` без внешних действий; `confirm` создаёт подтверждение и сообщение с кнопками «✅ Выполнить»/«❌ Отмена» (`confirm:<id>:approve|deny`), при отказе/истечении/выключенном Telegram — `cancelled` + аудит.
+- **Управление и история**: API `rules.list|enable|disable`, `runs.list|get`, `audit.tail`; CLI `assistant rules [list|enable|disable <id>]`, `assistant runs [ID]`, `assistant audit`; Telegram `/rules [list|enable|disable <id>]`, `/runs [n]`. Подробности и примеры — в [RUNNING.md](RUNNING.md#правила-и-автореакции-rulesyaml).
 
 ### Ручное управление из Telegram (уровни 2–3)
 
@@ -55,7 +65,7 @@
 ### Проверки
 
 ```sh
-.venv/bin/pytest -q          # Python: 952 теста (живые тесты systemd-run пропускаются без systemd --user)
+.venv/bin/pytest -q          # Python: 1054 теста (живые тесты systemd-run пропускаются без systemd --user)
 npm test                     # веб-стенд: 92 теста (Vitest)
 npm run typecheck
 npm run lint
@@ -64,7 +74,6 @@ npm run build
 
 ## Что пока не реализовано
 
-- **Этап 3** — правила и автореакции: `rules.yaml`, executor `notify`/`run_script`/`systemctl`, лимиты, breaker, dry-run, подтверждения.
 - **Этап 4** — jobs: `jobs.yaml`, cron/interval/at, misfire-политики, ручной запуск job (`/run <job>` зарезервирован, но jobs ещё не подключены; сейчас имя ищется только в `policy.scripts`).
 - **Этап 5** — LLM-интерфейс и LLM-управленец.
 - **Веб-панель в daemon-режиме**: «Исходящие», «Журнал», редактор policy, сценарии и `system.api_token` требуют методов Python-демона, которых ещё нет (панель отвечает `-32601` с явным текстом); браузерных тестов UI нет.
@@ -148,6 +157,29 @@ monitors:
     params: {host: 192.168.1.1}
 ```
 
+Пример `rules.yaml` (правило на критическое событие диска; скрипт `cleanup` описан в `policy.scripts`):
+
+```yaml
+rules:
+  - id: disk-cleanup
+    mode: auto
+    when:
+      event: monitor.state_changed
+      match: {monitor_id: disk-root, state: crit}
+    limits: {max_runs: 2, per: 1h, max_consecutive_failures: 3}
+    timeout: 10m
+    steps:
+      - name: notify-start
+        tool: notify
+        args: {severity: warning, text: "Диск {event.value}% — запускаю очистку"}
+      - name: cleanup
+        tool: run_script
+        args: {name: cleanup, timeout: 120s}
+      - name: notify-done
+        tool: notify
+        args: {text: "Очистка завершена (код {steps.cleanup.exit_code})"}
+```
+
 Секреты: `secrets/telegram_token` (токен бота, 0600) и `secrets/api_token` (bearer-токен HTTP API, 0600, ≥ 32 байт; нужен при `network.http.enabled: true`). Данные: `~/.local/share/assistantd/state.db`; сокет: `$XDG_RUNTIME_DIR/assistantd/control.sock`. Полное описание всех полей policy/monitors и установки systemd-юнита — в [RUNNING.md](RUNNING.md#python-демон-assistantd).
 
 CLI (общается с демоном через Unix-сокет; после установки — `.venv/bin/assistant`):
@@ -161,11 +193,16 @@ CLI (общается с демоном через Unix-сокет; после �
 .venv/bin/assistant reminders snooze 3 10
 .venv/bin/assistant reminders cancel 3
 .venv/bin/assistant monitors
+.venv/bin/assistant rules
+.venv/bin/assistant rules enable disk-cleanup
+.venv/bin/assistant runs
+.venv/bin/assistant runs <run-id>
+.venv/bin/assistant audit --limit 20
 .venv/bin/assistant reload
 .venv/bin/assistant doctor
 ```
 
-Telegram-команды: `/status`, `/reminders`, `/monitors`, `/remind in 30m текст`, `/remind at 2026-12-20T09:00 текст`, `/cancel <id>`, `/run <имя> [аргументы…]`, `/sh <команда>` (если включено), `/help`.
+Telegram-команды: `/status`, `/reminders`, `/monitors`, `/rules [list|enable|disable <id>]`, `/runs [n]`, `/remind in 30m текст`, `/remind at 2026-12-20T09:00 текст`, `/cancel <id>`, `/run <имя> [аргументы…]`, `/sh <команда>` (если включено), `/help`.
 
 Ручное управление (подтверждение приходит сообщением с кнопками):
 
@@ -215,7 +252,7 @@ npm run start -- -H 127.0.0.1 -p 3000
 
 ## Структура репозитория
 
-- `src/assistantd/` — Python-демон: `daemon.py`, `api.py`, `rpc.py`, `reminders.py`, `scheduler.py`, `outbox_sender.py`, `manual_run.py`, `housekeeping.py`, `bus.py`, `cli.py`, `config/`, `monitors/`, `store/`, `channels/`.
+- `src/assistantd/` — Python-демон: `daemon.py`, `api.py`, `rpc.py`, `reminders.py`, `scheduler.py`, `outbox_sender.py`, `manual_run.py`, `housekeeping.py`, `bus.py`, `cli.py`, `config/`, `monitors/`, `rules/`, `executor/`, `store/`, `channels/`.
 - `src/app/`, `src/components/`, `src/core/`, `src/lib/`, `src/db/`, `server.mjs` — веб-панель Next.js и встроенное TS-ядро demo-режима.
 - `tests/` — pytest (Python); `tests/web/` — Vitest (веб-стенд).
 - `systemd/assistantd.service` — пользовательский юнит systemd.
@@ -229,6 +266,7 @@ npm run start -- -H 127.0.0.1 -p 3000
 - Токены хранятся в файлах 0600, не пишутся в YAML, БД, логи, аудит и тексты ошибок; аргументы в аудите редактируются.
 - HTTP API по умолчанию выключен; при включении обязательны bearer-токен, непустой `allowed_cidrs` и файл токена 0600 (≥ 32 байт). Наружу порт не публикуется; для удалённого доступа рекомендован Tailscale Serve.
 - Панель по умолчанию только loopback; удалённый доступ — явным `ASSISTANTD_ALLOW_REMOTE_PANEL=1`, для внешних клиентов — HTTP API.
+- Правила и автореакции: изменяющие шаги (`run_script`, `systemctl`) разрешены только из `policy.scripts` и `policy.systemctl`, проверяются при загрузке; скрипты идут в песочнице `systemd-run --user`, `sudo -n` используется только для явно разрешённых пар `systemctl`; шаблоны не дают доступа к произвольным объектам; `defaults.dry_run: true` переводит правила в режим наблюдения; breaker отключает правило после серии падений.
 - Ручное управление из Telegram: доступ к аккаунту из allowlist даёт запуск allow-list скриптов, а при включённом `/sh` — произвольных команд от вашего пользователя. Подтверждение inline-кнопкой, `dry_run`, лимиты и `NoNewPrivileges=yes` снижают риск, но не заменяют защиту Telegram-аккаунта; sudo не используется.
 
 ## Документация

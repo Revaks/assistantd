@@ -109,17 +109,17 @@ class SystemctlRuleConfig(_Model):
 
 class DefaultsConfig(_Model):
     run_script_timeout: Duration = "120s"
-    systemctl_timeout: Duration = "30s"
-    chain_timeout: Duration = "10m"
-    step_max_output_bytes: int = 65536
+    systemctl_timeout: PositiveDuration = "30s"
+    chain_timeout: PositiveDuration = "10m"
+    step_max_output_bytes: int = Field(default=65536, ge=1)
     monitor_max_consecutive_errors: int = Field(default=3, ge=1)
     monitor_repeat_every: Duration = "6h"
     monitor_interval: PositiveDuration = "60s"
     monitor_timeout: PositiveDuration = "5s"
-    rule_max_runs: int = 5
-    rule_per: Duration = "1h"
-    rule_max_consecutive_failures: int = 3
-    confirmation_timeout: Duration = "10m"
+    rule_max_runs: int = Field(default=5, ge=1)
+    rule_per: PositiveDuration = "1h"
+    rule_max_consecutive_failures: int = Field(default=3, ge=1)
+    confirmation_timeout: PositiveDuration = "10m"
     job_misfire_grace: Duration = "2m"
     job_max_catch_up: int = 10
     dry_run: bool = False

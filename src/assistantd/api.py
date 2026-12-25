@@ -1,4 +1,4 @@
-"""RPC API methods (spec §10.1): reminders, status, config reload, doctor.
+"""RPC API methods (spec §10.1): reminders, monitors, rules, runs, audit, status, reload, doctor.
 
 Every method maps what the services raise onto the codes of `rpc`: a caller learns what
 went wrong with its request, and never anything about the inside of the daemon.
@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from .audit import AuditLogger
 from .config.loader import ConfigError, ConfigLoader, ConfigSnapshot
 from .monitors.service import MonitorService
+from .rules.engine import RuleEngine
 from .reminders import InvalidReminderStateError, Reminder, ReminderNotFoundError, ReminderService
 from .rpc import APP_ERR_CONFIG, APP_ERR_INVALID_STATE, APP_ERR_NOT_FOUND, JSONRPC_INVALID_PARAMS, RpcDispatcher, RpcError
 from .store.db import Database
@@ -46,6 +47,24 @@ class _IdParams(_Params):
 
 class _MonitorIdParams(_Params):
     id: str = Field(min_length=1)
+
+
+class _RuleIdParams(_Params):
+    id: str = Field(min_length=1)
+
+
+class _RunsListParams(_Params):
+    limit: int = Field(default=50, strict=True, ge=1, le=500)
+    def_type: Literal["rule", "job"] | None = None
+    def_id: str | None = Field(default=None, min_length=1)
+
+
+class _RunGetParams(_Params):
+    id: str = Field(min_length=1)
+
+
+class _AuditTailParams(_Params):
+    limit: int = Field(default=50, strict=True, ge=1, le=500)
 
 
 class _SnoozeParams(_IdParams):
@@ -97,6 +116,7 @@ class Api:
         reload_config: Callable[[], Awaitable[ConfigSnapshot]] | None = None,
         doctor_checks: Callable[[], Awaitable[list[dict[str, Any]]]] | None = None,
         monitors: MonitorService | None = None,
+        rules: RuleEngine | None = None,
         now: Callable[[], datetime] = utc_now,
     ) -> None:
         self._version = version
@@ -110,6 +130,7 @@ class Api:
         self._reload_config = reload_config
         self._doctor_checks = doctor_checks
         self._monitors = monitors
+        self._rules = rules
         self._now = now
 
     def register(self, dispatcher: RpcDispatcher) -> None:
@@ -122,6 +143,12 @@ class Api:
             ("reminders.cancel", lambda p: self._change("cancel", p)),
             ("monitors.list", self._monitors_list),
             ("monitors.get", self._monitors_get),
+            ("rules.list", self._rules_list),
+            ("rules.enable", lambda p: self._rule_toggle("enable", p)),
+            ("rules.disable", lambda p: self._rule_toggle("disable", p)),
+            ("runs.list", self._runs_list),
+            ("runs.get", self._runs_get),
+            ("audit.tail", self._audit_tail),
             ("config.reload", self._reload),
             ("doctor", self._doctor),
         ):
@@ -207,6 +234,36 @@ class Api:
         if view is None:
             raise RpcError(APP_ERR_NOT_FOUND, f"monitor {p.id} does not exist")
         return view
+
+    def _rules_list(self, params: dict) -> list[dict[str, Any]]:
+        _Params.model_validate(params)
+        return [] if self._rules is None else self._rules.list_rules()
+
+    def _rule_toggle(self, action: str, params: dict) -> dict[str, Any]:
+        p = _RuleIdParams.model_validate(params)
+        change = None
+        if self._rules is not None:
+            change = self._rules.enable_rule if action == "enable" else self._rules.disable_rule
+        if change is None or not change(p.id, actor="user", actor_id="user"):
+            raise RpcError(APP_ERR_NOT_FOUND, f"rule {p.id} does not exist")
+        return {"ok": True}
+
+    def _runs_list(self, params: dict) -> list[dict[str, Any]]:
+        p = _RunsListParams.model_validate(params)
+        if self._rules is None:
+            return []
+        return self._rules.list_runs(limit=p.limit, def_type=p.def_type, def_id=p.def_id)
+
+    def _runs_get(self, params: dict) -> dict[str, Any]:
+        p = _RunGetParams.model_validate(params)
+        run = None if self._rules is None else self._rules.get_run(p.id)
+        if run is None:
+            raise RpcError(APP_ERR_NOT_FOUND, f"run {p.id} does not exist")
+        return run
+
+    def _audit_tail(self, params: dict) -> list[dict[str, Any]]:
+        p = _AuditTailParams.model_validate(params)
+        return self._audit.tail(p.limit)
 
     async def _reload(self, params: dict) -> dict[str, Any]:
         """Reload the configuration the way the daemon wants it done, and leave a row about it."""

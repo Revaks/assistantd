@@ -1,4 +1,4 @@
-"""policy.yaml, monitors.yaml and secret files: loading, validation, reload (spec §5.1–§5.3)."""
+"""policy.yaml, monitors.yaml, rules.yaml and secret files: loading, validation, reload (spec §5.1–§5.4)."""
 
 import hashlib
 import json
@@ -12,12 +12,15 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
-from ..timeutil import utc_now
+from ..rules.templates import rule_template_errors
+from ..timeutil import parse_duration, utc_now
 from .models import PolicyConfig
 from .monitors import MonitorConfig, MonitorsDocument
+from .rules import RuleConfig, RulesDocument
 
 POLICY_FILE = "policy.yaml"
 MONITORS_FILE = "monitors.yaml"
+RULES_FILE = "rules.yaml"
 TELEGRAM_TOKEN_FILE = "secrets/telegram_token"
 MIN_API_TOKEN_BYTES = 32
 # Raised by the OS and by Python's own converters when configuration input is unusable
@@ -44,6 +47,7 @@ class ConfigSnapshot:
     api_token: str | None = field(repr=False)
     telegram_token: str | None = field(repr=False)
     monitors: tuple[MonitorConfig, ...] = ()
+    rules: tuple[RuleConfig, ...] = ()
 
 
 class ConfigLoader:
@@ -79,15 +83,18 @@ class ConfigLoader:
         document = _read_document(self._config_dir, POLICY_FILE)
         policy = _parse_policy(document)
         monitors = _parse_monitors(_read_document(self._config_dir, MONITORS_FILE))
+        rules = _parse_rules(_read_document(self._config_dir, RULES_FILE))
         api_token, telegram_token = _validate_policy(policy, self._config_dir)
+        _validate_rules(rules, policy)
         return ConfigSnapshot(
             config_dir=self._config_dir,
             policy=policy,
-            config_hash=_config_hash(policy, monitors),
+            config_hash=_config_hash(policy, monitors, rules),
             loaded_at=self._clock(),
             api_token=api_token,
             telegram_token=telegram_token,
             monitors=monitors,
+            rules=rules,
         )
 
 
@@ -165,11 +172,58 @@ def _parse_monitors(document: dict) -> tuple[MonitorConfig, ...]:
     return tuple(parsed.monitors)
 
 
-def _config_hash(policy: PolicyConfig, monitors: tuple[MonitorConfig, ...]) -> str:
+def _parse_rules(document: dict) -> tuple[RuleConfig, ...]:
+    try:
+        parsed = RulesDocument.model_validate(document)
+    except ValidationError as exc:
+        raise ConfigError([
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}" for error in exc.errors()
+        ]) from None
+    seen: set[str] = set()
+    for index, rule in enumerate(parsed.rules):
+        if rule.id in seen:
+            raise ConfigError([f"rules.{index}.id: duplicate rule id '{rule.id}'"])
+        seen.add(rule.id)
+    return tuple(parsed.rules)
+
+
+def _validate_rules(rules: tuple[RuleConfig, ...], policy: PolicyConfig) -> None:
+    errors: list[str] = []
+    for index, rule in enumerate(rules):
+        for suffix, message in rule_template_errors(rule):
+            errors.append(f"rules.{index}.{suffix}: {message}")
+        for step_index, step in enumerate(rule.steps):
+            if step.tool == "run_script":
+                script = policy.scripts.get(step.args.name)
+                if script is None:
+                    errors.append(
+                        f"rules.{index}.steps.{step_index}.args.name: unknown script '{step.args.name}'")
+                elif step.args.timeout is not None:
+                    if parse_duration(step.args.timeout) > parse_duration(script.timeout):
+                        errors.append(
+                            f"rules.{index}.steps.{step_index}.args.timeout: "
+                            f"must not exceed script timeout '{script.timeout}'")
+            elif step.tool == "systemctl":
+                args = step.args
+                allowed = any(
+                    entry.unit == args.unit and entry.scope == args.scope and args.action in entry.actions
+                    for entry in policy.systemctl)
+                if not allowed:
+                    errors.append(
+                        f"rules.{index}.steps.{step_index}.args: action '{args.action}' on '{args.unit}' "
+                        f"(scope {args.scope}) is not allowed by policy.systemctl")
+    if errors:
+        raise ConfigError(errors)
+
+
+def _config_hash(policy: PolicyConfig, monitors: tuple[MonitorConfig, ...], rules: tuple[RuleConfig, ...]) -> str:
     monitor_part = json.dumps(
         sorted((monitor.model_dump(mode="json") for monitor in monitors), key=lambda item: item["id"]),
         sort_keys=True, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(f"{policy.model_dump_json()}|{monitor_part}".encode()).hexdigest()
+    rule_part = json.dumps(
+        sorted((rule.model_dump(mode="json") for rule in rules), key=lambda item: item["id"]),
+        sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(f"{policy.model_dump_json()}|{monitor_part}|{rule_part}".encode()).hexdigest()
 
 
 def _validate_policy(policy: PolicyConfig, config_dir: Path) -> tuple[str | None, str | None]:

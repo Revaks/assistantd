@@ -70,6 +70,17 @@ def _parser() -> argparse.ArgumentParser:
     snooze.add_argument("id", type=int)
     snooze.add_argument("minutes", type=int)
     commands.add_parser("monitors", help="show monitor states")
+    rules = commands.add_parser("rules", help="list, enable or disable rules")
+    rsub = rules.add_subparsers(dest="rules_command")
+    rsub.add_parser("list", help="show rules")
+    for name in ("enable", "disable"):
+        item = rsub.add_parser(name)
+        item.add_argument("id")
+    runs = commands.add_parser("runs", help="show run history")
+    runs.add_argument("id", nargs="?")
+    runs.add_argument("--limit", type=int)
+    audit = commands.add_parser("audit", help="show recent audit rows")
+    audit.add_argument("--limit", type=int)
     commands.add_parser("reload", help="reload the configuration")
     commands.add_parser("doctor", help="check every part of the daemon")
     return parser
@@ -130,6 +141,69 @@ def _monitors(client: Any) -> int:
     return 0
 
 
+def _rules(args: argparse.Namespace, client: Any) -> int:
+    if args.rules_command in (None, "list"):
+        rules = client.call("rules.list")
+        if not rules:
+            print("no rules")
+            return 0
+        for item in rules:
+            if not item.get("enabled", True):
+                status = "disabled(config)"
+            elif item.get("disabled"):
+                status = "disabled"
+                if item.get("disabled_reason"):
+                    status += f"({item['disabled_reason']})"
+            else:
+                status = "enabled"
+            print(f"{item.get('id', '?')} [{status}] mode={item.get('mode')} "
+                  f"failures={item.get('consecutive_failures', 0)}")
+        return 0
+    client.call(f"rules.{args.rules_command}", {"id": args.id})
+    print("ok")
+    return 0
+
+
+def _runs(args: argparse.Namespace, client: Any) -> int:
+    if args.id is not None:
+        run = client.call("runs.get", {"id": args.id})
+        print(f"{run['id']} [{run['status']}] {run['def_type']}:{run['def_id']} error={run.get('error')}")
+        for step in run.get("steps", []):
+            line = f"  #{step['step_index']} {step['name']} {step['tool']} [{step['status']}]"
+            if step.get("exit_code") is not None:
+                line += f" exit={step['exit_code']}"
+            if step.get("error"):
+                line += f" error={step['error']}"
+            print(line)
+        return 0
+    params = {"limit": args.limit} if args.limit is not None else {}
+    runs = client.call("runs.list", params)
+    if not runs:
+        print("no runs")
+        return 0
+    for item in runs:
+        line = f"{item['id']} [{item['status']}] {item['def_type']}:{item['def_id']}"
+        if item.get("error"):
+            line += f" error={item['error']}"
+        print(line)
+    return 0
+
+
+def _audit(args: argparse.Namespace, client: Any) -> int:
+    params = {"limit": args.limit} if args.limit is not None else {}
+    rows = client.call("audit.tail", params)
+    if not rows:
+        print("no audit rows")
+        return 0
+    for row in rows:
+        line = (f"{row['ts']} {row['actor']} {row.get('actor_id') or '-'} {row['action']} "
+                f"{row.get('target') or '-'} [{row['result']}]")
+        if row.get("detail"):
+            line += f" {row['detail']}"
+        print(line)
+    return 0
+
+
 def _doctor(client: Any) -> int:
     checks = client.call("doctor").get("checks", [])
     for check in checks:
@@ -156,6 +230,12 @@ def main(argv: list[str] | None = None, *, client_factory: Any = None) -> int:
             return _reminders(args, client)
         if args.command == "monitors":
             return _monitors(client)
+        if args.command == "rules":
+            return _rules(args, client)
+        if args.command == "runs":
+            return _runs(args, client)
+        if args.command == "audit":
+            return _audit(args, client)
         if args.command == "reload":
             print(client.call("config.reload").get("config_hash", ""))
             return 0
