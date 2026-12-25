@@ -14,8 +14,18 @@ class _Model(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+MAX_DURATION_SECONDS = 10 * 366 * 86400       # ten years: large enough for schedules, safe for datetimes
+
+
+def _checked_duration(value: str) -> float:
+    seconds = parse_duration(value).total_seconds()
+    if seconds > MAX_DURATION_SECONDS:
+        raise ValueError("duration is too large")
+    return seconds
+
+
 def _duration(value: str) -> str:
-    parse_duration(value)
+    _checked_duration(value)
     return value
 
 
@@ -27,7 +37,7 @@ def _cidr(value: str) -> str:
 
 
 def _positive_duration(value: str) -> str:
-    if parse_duration(value).total_seconds() <= 0:
+    if _checked_duration(value) <= 0:
         raise ValueError("expected a positive duration")
     return value
 

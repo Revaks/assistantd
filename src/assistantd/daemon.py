@@ -296,8 +296,9 @@ class Daemon:
             recovered = recover_confirmations(
                 confirmations=confirmations, audit=self._audit,
                 outbox=self._outbox_repo, now=now)
-        self._rules.expire_confirmations(now)
-        if recovered["expired"] or recovered["interrupted"]:
+        rules_expired = self._rules.expire_confirmations(now)
+        rules_interrupted = self._rules.interrupt_confirmations(now)
+        if recovered["expired"] or recovered["interrupted"] or rules_expired or rules_interrupted:
             self._wake_outbox()
 
     def _interrupt_unfinished(self, now: datetime) -> int:

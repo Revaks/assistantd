@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from assistantd.audit import AuditLogger
 from assistantd.bus import Event
 from assistantd.config.loader import ConfigLoader
+from assistantd.executor import service as executor_service
 from assistantd.executor.service import RunExecutor
 from assistantd.manual_run import ManualOutcome
 from assistantd.rules.engine import RuleEngine
@@ -676,3 +677,208 @@ async def test_missing_rule_and_launch_error_and_shutdown_cancellation(tmp_path)
     step = s2.runs.steps(run3.id)[0]
     assert step.finished_at is None and step.status == "failed"
     assert s2.execute.cancelled is True
+
+
+async def test_chain_deadline_at_step_boundary_fails_and_trips_breaker(tmp_path, monkeypatch):
+    yaml = """rules:
+  - id: boundary
+    timeout: 1s
+    limits: {max_consecutive_failures: 1}
+    when: {event: monitor.state_changed, match: {monitor_id: disk-root}}
+    steps:
+      - name: first
+        tool: notify
+        args: {text: first}
+      - name: second
+        tool: notify
+        args: {text: second}
+"""
+    # after the first step succeeded, the chain deadline is already gone before the second starts
+    s = build(tmp_path / "after", yaml)
+    ticks = iter([100.0, 100.0, 100.0, 100.0, 102.0])
+    with monkeypatch.context() as patch:
+        patch.setattr(executor_service, "time", SimpleNamespace(monotonic=lambda: next(ticks, 102.0)))
+        s.engine.handle_event(event(1))
+        await s.executor.run_next()
+    run = s.runs.list()[0]
+    assert run.status == "failed" and run.error == "timeout"
+    steps = s.runs.steps(run.id)
+    assert [(step.name, step.status) for step in steps] == [("first", "succeeded"), ("second", "skipped")]
+    texts = [item[1]["text"] for item in outbox_rows(s) if item[0] == "desktop"]
+    assert texts[0] == "first" and any("отключено" in text for text in texts)
+    state = s.definitions.get("rule", "boundary")
+    assert state.consecutive_failures == 1 and state.disabled is True
+    assert any(row[0] == "rule.breaker_opened" and row[4] == "disabled" for row in audit_rows(s))
+
+    # the deadline is already gone before the very first step starts
+    s2 = build(tmp_path / "before", yaml)
+    ticks2 = iter([100.0, 102.0])
+    with monkeypatch.context() as patch:
+        patch.setattr(executor_service, "time", SimpleNamespace(monotonic=lambda: next(ticks2, 102.0)))
+        s2.engine.handle_event(event(1))
+        await s2.executor.run_next()
+    run2 = s2.runs.list()[0]
+    assert run2.status == "failed" and run2.error == "timeout"
+    steps2 = s2.runs.steps(run2.id)
+    assert [(step.name, step.status, step.error) for step in steps2] == [
+        ("first", "skipped", None), ("second", "skipped", None)]
+    assert not any(item[1].get("text") in ("first", "second") for item in outbox_rows(s2))
+    state2 = s2.definitions.get("rule", "boundary")
+    assert state2.consecutive_failures == 1 and state2.disabled is True
+
+
+async def test_queued_run_revalidates_current_policy_and_rule_before_execution(tmp_path):
+    yaml = """rules:
+  - id: disk-cleanup
+    when: {event: monitor.state_changed, match: {monitor_id: disk-root}}
+    steps:
+      - name: notify-start
+        tool: notify
+        args: {text: "v={event.value}"}
+      - name: cleanup
+        tool: run_script
+        args: {name: cleanup}
+"""
+    s = build(tmp_path / "dry", yaml)
+    s.engine.handle_event(event(1))
+    snapshot = s.holder["snapshot"]
+    dry_policy = snapshot.policy.model_copy(update={
+        "defaults": snapshot.policy.defaults.model_copy(update={"dry_run": True})})
+    s.holder["snapshot"] = dataclasses.replace(snapshot, policy=dry_policy)
+    await s.executor.run_next()
+    run = s.runs.list()[0]
+    assert run.status == "dry_run" and run.error is None
+    steps = s.runs.steps(run.id)
+    assert [step.status for step in steps] == ["dry_run", "dry_run"]
+    assert steps[0].args["text"] == "v=96.0" and steps[1].args["name"] == "cleanup"
+    assert s.execute.calls == [] and outbox_rows(s) == []
+    assert audit_rows(s)[-1][:5] == ("rule.dry_run", "rule", "disk-cleanup", "disk-cleanup", "dry_run")
+    assert s.definitions.get("rule", "disk-cleanup") is None
+
+    # reloading the rule itself to mode: dry_run has the same no-side-effects effect
+    s_mode = build(tmp_path / "mode", yaml)
+    s_mode.engine.handle_event(event(1))
+    mode_snapshot = s_mode.holder["snapshot"]
+    dry_rule = mode_snapshot.rules[0].model_copy(update={"mode": "dry_run"})
+    s_mode.holder["snapshot"] = dataclasses.replace(mode_snapshot, rules=(dry_rule,))
+    await s_mode.executor.run_next()
+    run_mode = s_mode.runs.list()[0]
+    assert run_mode.status == "dry_run" and s_mode.execute.calls == [] and outbox_rows(s_mode) == []
+
+    # a rule disabled in configuration while queued is not executed
+    s_off = build(tmp_path / "off", yaml)
+    s_off.engine.handle_event(event(1))
+    off_snapshot = s_off.holder["snapshot"]
+    off_rule = off_snapshot.rules[0].model_copy(update={"enabled": False})
+    s_off.holder["snapshot"] = dataclasses.replace(off_snapshot, rules=(off_rule,))
+    await s_off.executor.run_next()
+    run_off = s_off.runs.list()[0]
+    assert run_off.status == "cancelled" and run_off.error == "rule disabled"
+    assert s_off.runs.steps(run_off.id) == [] and s_off.execute.calls == [] and outbox_rows(s_off) == []
+    assert audit_rows(s_off)[-1][:5] == (
+        "rule.disabled_skip", "rule", "disk-cleanup", "disk-cleanup", "disabled")
+
+    # a breaker opened while the run is queued skips execution with an audit row
+    s_breaker = build(tmp_path / "breaker", yaml)
+    s_breaker.engine.handle_event(event(1))
+    with s_breaker.db.transaction():
+        s_breaker.definitions.disable("rule", "disk-cleanup")
+    await s_breaker.executor.run_next()
+    run_breaker = s_breaker.runs.list()[0]
+    assert run_breaker.status == "cancelled" and run_breaker.error == "breaker_open"
+    assert s_breaker.runs.steps(run_breaker.id) == []
+    assert s_breaker.execute.calls == [] and outbox_rows(s_breaker) == []
+    assert audit_rows(s_breaker)[-1][:5] == (
+        "rule.breaker_open", "rule", "disk-cleanup", "disk-cleanup", "breaker_open")
+
+
+async def test_confirmed_run_finishes_confirmation_only_when_execution_completes(tmp_path):
+    yaml = """rules:
+  - id: disk-cleanup
+    mode: confirm
+    when: {event: monitor.state_changed, match: {monitor_id: disk-root}}
+    steps:
+      - name: notify-start
+        tool: notify
+        args: {text: "v={event.value}"}
+      - name: cleanup
+        tool: run_script
+        args: {name: cleanup}
+"""
+    s = build(tmp_path, yaml)
+    s.engine.handle_event(event(1))
+    reply, wake = s.engine.confirm_decision(
+        1, "approve", user_id=7, now=T0 + timedelta(seconds=1))
+    assert wake is True and s.confirmations.get(1).resolved_at is None
+    await s.executor.run_next()
+    row = s.confirmations.get(1)
+    run = s.runs.find_by_dedup_key("rule:disk-cleanup:1")
+    assert run.status == "succeeded"
+    assert row.status == "approved" and row.resolved_at == T0
+    assert row.resolved_at == run.finished_at
+
+    # an approved run converted to dry_run at execution time finishes its confirmation too
+    s2 = build(tmp_path / "dry", yaml)
+    s2.engine.handle_event(event(1))
+    assert s2.engine.confirm_decision(1, "approve", user_id=7, now=T0 + timedelta(seconds=1))[1] is True
+    snapshot = s2.holder["snapshot"]
+    dry_policy = snapshot.policy.model_copy(update={
+        "defaults": snapshot.policy.defaults.model_copy(update={"dry_run": True})})
+    s2.holder["snapshot"] = dataclasses.replace(snapshot, policy=dry_policy)
+    await s2.executor.run_next()
+    run2 = s2.runs.find_by_dedup_key("rule:disk-cleanup:1")
+    assert run2.status == "dry_run" and s2.execute.calls == []
+    assert not any("v=96.0" in item[1].get("text", "") for item in outbox_rows(s2))
+    row2 = s2.confirmations.get(1)
+    assert row2.status == "approved" and row2.resolved_at == T0
+
+
+async def test_worker_crash_fails_run_and_keeps_worker_alive(tmp_path):
+    yaml = """rules:
+  - id: worker-rule
+    when: {event: monitor.state_changed, match: {monitor_id: disk-root}}
+    steps:
+      - name: cleanup
+        tool: run_script
+        args: {name: cleanup}
+"""
+    s = build(tmp_path, yaml)
+    original_finish_step = s.runs.finish_step
+    fail = {"armed": True}
+
+    def crash(*args, **kwargs):
+        if fail["armed"]:
+            raise RuntimeError("boom")
+        return original_finish_step(*args, **kwargs)
+
+    s.runs.finish_step = crash
+    s.engine.handle_event(event(1))
+    s.executor.start()
+    try:
+        for _ in range(200):
+            rows = s.runs.list()
+            if rows and rows[0].status == "failed":
+                break
+            await asyncio.sleep(0.01)
+        run = s.runs.list()[0]
+        assert run.status == "failed" and run.error == "internal error: RuntimeError"
+        steps = s.runs.steps(run.id)
+        assert steps[0].status == "failed" and steps[0].error == "internal error: RuntimeError"
+        assert steps[0].finished_at is not None
+        assert any(row[0] == "rule.executor_error" and row[5] == "RuntimeError" for row in audit_rows(s))
+        state = s.definitions.get("rule", "worker-rule")
+        assert state.consecutive_failures == 1 and state.disabled is False
+        assert all(not task.done() for task in s.executor.running_tasks()) and len(s.executor.running_tasks()) == 4
+
+        fail["armed"] = False
+        s.engine.handle_event(event(2))
+        for _ in range(200):
+            second = s.runs.find_by_dedup_key("rule:worker-rule:2")
+            if second is not None and second.status == "succeeded":
+                break
+            await asyncio.sleep(0.01)
+        assert s.runs.find_by_dedup_key("rule:worker-rule:2").status == "succeeded"
+        assert s.definitions.get("rule", "worker-rule").consecutive_failures == 0
+    finally:
+        s.runs.finish_step = original_finish_step
+        await s.executor.stop()

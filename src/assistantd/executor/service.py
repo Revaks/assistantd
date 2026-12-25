@@ -25,11 +25,12 @@ from ..config.rules import (
 )
 from ..manual_run import ManualOutcome, execute_command, script_properties, systemd_run_argv
 from ..rules.templates import TemplateError, raw_step_args, render_step_args
+from ..store.confirmations import ConfirmationRepo
 from ..store.db import Database
 from ..store.definitions import DefinitionStateRepo
 from ..store.outbox import OutboxRepo
 from ..store.runs import Run, RunRepo
-from ..timeutil import parse_duration, utc_now
+from ..timeutil import format_utc, parse_duration, utc_now
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +66,7 @@ class RunExecutor:
         config_dir: Path,
         runs: RunRepo | None = None,
         definitions: DefinitionStateRepo | None = None,
+        confirmations: ConfirmationRepo | None = None,
         desktop_enabled: Callable[[], bool] = lambda: False,
         telegram_enabled: Callable[[], bool] = lambda: False,
         on_outbox: Callable[[], None] = lambda: None,
@@ -79,6 +81,7 @@ class RunExecutor:
         self._config_dir = Path(config_dir)
         self._runs = runs if runs is not None else RunRepo(db)
         self._definitions = definitions if definitions is not None else DefinitionStateRepo(db)
+        self._confirmations = confirmations if confirmations is not None else ConfirmationRepo(db)
         self._desktop_enabled = desktop_enabled
         self._telegram_enabled = telegram_enabled
         self._on_outbox = on_outbox
@@ -139,27 +142,38 @@ class RunExecutor:
 
     async def _worker(self) -> None:
         while not self._stopping:
-            run = self._claim()
-            if run is not None:
-                self._busy += 1
-                try:
-                    await self._execute_run(run)
-                finally:
-                    self._busy -= 1
-                continue
-            self._wake.clear()
-            run = self._claim()
-            if run is not None:
-                self._busy += 1
-                try:
-                    await self._execute_run(run)
-                finally:
-                    self._busy -= 1
-                continue
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=1.0)
-            except TimeoutError:
-                pass
+                run = self._claim()
+                if run is not None:
+                    await self._process(run)
+                    continue
+                self._wake.clear()
+                run = self._claim()
+                if run is not None:
+                    await self._process(run)
+                    continue
+                try:
+                    await asyncio.wait_for(self._wake.wait(), timeout=1.0)
+                except TimeoutError:
+                    pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("executor: worker iteration failed")
+                await asyncio.sleep(0.05)
+
+    async def _process(self, run: Run) -> None:
+        self._busy += 1
+        try:
+            try:
+                await self._execute_run(run)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.exception("executor: run %s failed unexpectedly", run.id)
+                self._handle_crashed_run(run, exc)
+        finally:
+            self._busy -= 1
 
     def _claim(self) -> Run | None:
         with self._db.transaction():
@@ -180,12 +194,34 @@ class RunExecutor:
         policy = snapshot.policy
         rule = next((item for item in snapshot.rules if item.id == run.def_id), None) \
             if run.def_type == RULE_DEF_TYPE else None
-        if rule is None:
-            with self._db.transaction():
-                self._runs.finish(run.id, "failed", now=self._now(), error="rule not found")
-            return
         params = run.params if isinstance(run.params, dict) else {}
         event_payload = params.get("event") if isinstance(params.get("event"), dict) else {}
+        now = self._now()
+        if rule is None:
+            with self._db.transaction():
+                self._runs.finish(run.id, "failed", now=now, error="rule not found")
+                self._finish_linked_confirmation(run, now=now)
+            return
+        state = self._definitions.get(RULE_DEF_TYPE, rule.id)
+        if state is not None and state.disabled:
+            with self._db.transaction():
+                self._runs.finish(run.id, "cancelled", now=now, error="breaker_open")
+                self._audit.write(
+                    actor=RULE_DEF_TYPE, actor_id=rule.id, action="rule.breaker_open", target=rule.id,
+                    result="breaker_open", detail=state.disabled_reason or "disabled", run_id=run.id)
+                self._finish_linked_confirmation(run, now=now)
+            return
+        if not rule.enabled:
+            with self._db.transaction():
+                self._runs.finish(run.id, "cancelled", now=now, error="rule disabled")
+                self._audit.write(
+                    actor=RULE_DEF_TYPE, actor_id=rule.id, action="rule.disabled_skip", target=rule.id,
+                    result="disabled", detail="rule is disabled in configuration", run_id=run.id)
+                self._finish_linked_confirmation(run, now=now)
+            return
+        if policy.defaults.dry_run or rule.mode == "dry_run":
+            self._finish_as_dry_run(run, rule, event_payload, now)
+            return
         definition = {"id": rule.id, "type": run.def_type}
         timeout_seconds = effective_rule_timeout(rule, policy)
         deadline = time.monotonic() + timeout_seconds
@@ -243,7 +279,7 @@ class RunExecutor:
                     self._skip_remaining(run, rule, rule.steps, index + 1, "previous step failed")
                     break
 
-        final_status = "failed" if failed_any else "succeeded"
+        final_status = "failed" if (failed_any or chain_timed_out) else "succeeded"
         final_error = (first_error if failed_any else None)
         if chain_timed_out:
             final_error = "timeout"
@@ -251,19 +287,87 @@ class RunExecutor:
         breaker_notified = False
         with self._db.transaction():
             self._runs.finish(run.id, final_status, now=now, error=final_error)
-            if final_status == "succeeded":
-                self._definitions.record_success(RULE_DEF_TYPE, rule.id, now=now)
-            else:
-                _max_runs, _per, max_failures = effective_rule_limits(rule, policy)
-                newly = self._definitions.record_failure(
-                    RULE_DEF_TYPE, rule.id, now=now, max_failures=max_failures)
-                if newly:
-                    self._audit.write(
-                        actor="system", action="rule.breaker_opened", target=rule.id, result="disabled",
-                        detail=f"consecutive_failures={max_failures}", run_id=run.id)
-                    text = (f"assistantd: правило «{rule.id}» отключено после {max_failures} ошибок подряд "
-                            f"(consecutive_failures)")
-                    breaker_notified = self._enqueue_notice(text, "critical", now)
+            self._finish_linked_confirmation(run, now=now)
+            breaker_notified = self._update_breaker_locked(run, rule, policy, final_status, now)
+        if breaker_notified:
+            self._on_outbox()
+
+    def _finish_as_dry_run(
+        self, run: Run, rule: RuleConfig, event_payload: dict[str, Any], now: datetime,
+    ) -> None:
+        definition = {"id": rule.id, "type": RULE_DEF_TYPE}
+        steps_context: dict[str, dict[str, Any]] = {}
+        with self._db.transaction():
+            for index, step in enumerate(rule.steps):
+                name = step_name(step, index)
+                try:
+                    rendered = render_step_args(
+                        step, event=event_payload, definition=definition, steps=steps_context)
+                    error = None
+                except TemplateError as exc:
+                    rendered = raw_step_args(step)
+                    error = str(exc)
+                self._runs.insert_step(
+                    run_id=run.id, step_index=index, name=name, tool=step.tool, args=rendered,
+                    status="dry_run", now=now, error=error)
+                steps_context[name] = _step_context("dry_run", error=error, duration_ms=0)
+            self._runs.finish(run.id, "dry_run", now=now, error=None)
+            self._audit.write(
+                actor=RULE_DEF_TYPE, actor_id=rule.id, action="rule.dry_run", target=rule.id,
+                result="dry_run", detail=f"run {run.id}", run_id=run.id)
+            self._finish_linked_confirmation(run, now=now)
+
+    def _update_breaker_locked(
+        self, run: Run, rule: RuleConfig, policy: PolicyConfig, final_status: str, now: datetime,
+    ) -> bool:
+        if final_status == "succeeded":
+            self._definitions.record_success(RULE_DEF_TYPE, rule.id, now=now)
+            return False
+        _max_runs, _per, max_failures = effective_rule_limits(rule, policy)
+        newly = self._definitions.record_failure(
+            RULE_DEF_TYPE, rule.id, now=now, max_failures=max_failures)
+        if not newly:
+            return False
+        self._audit.write(
+            actor="system", action="rule.breaker_opened", target=rule.id, result="disabled",
+            detail=f"consecutive_failures={max_failures}", run_id=run.id)
+        text = (f"assistantd: правило «{rule.id}» отключено после {max_failures} ошибок подряд "
+                f"(consecutive_failures)")
+        return self._enqueue_notice(text, "critical", now)
+
+    def _linked_confirmation_id(self, run: Run) -> int | None:
+        params = run.params if isinstance(run.params, dict) else {}
+        value = params.get("confirmation_id")
+        return value if isinstance(value, int) else None
+
+    def _finish_linked_confirmation(self, run: Run, *, now: datetime) -> None:
+        confirmation_id = self._linked_confirmation_id(run)
+        if confirmation_id is not None:
+            self._confirmations.finish(confirmation_id, now=now)
+
+    def _handle_crashed_run(self, run: Run, exc: Exception) -> None:
+        now = self._now()
+        current = self._runs.get(run.id)
+        if current is None or current.status != "running":
+            return
+        snapshot = self._snapshot_provider()
+        policy = snapshot.policy
+        rule = next((item for item in snapshot.rules if item.id == run.def_id), None) \
+            if run.def_type == RULE_DEF_TYPE else None
+        error = redact_text(f"internal error: {type(exc).__name__}")
+        breaker_notified = False
+        with self._db.transaction():
+            self._db.conn.execute(
+                "UPDATE run_steps SET status = 'failed', error = ?, finished_at = ? "
+                "WHERE run_id = ? AND finished_at IS NULL", (error, format_utc(now), run.id))
+            self._runs.finish(run.id, "failed", now=now, error=error)
+            self._finish_linked_confirmation(run, now=now)
+            self._audit.write(
+                actor=RULE_DEF_TYPE, actor_id=run.def_id, action="rule.executor_error",
+                target=run.def_id, result="error", detail=type(exc).__name__, run_id=run.id)
+            if rule is not None:
+                breaker_notified = self._update_breaker_locked(
+                    run, rule, policy, "failed", now)
         if breaker_notified:
             self._on_outbox()
 

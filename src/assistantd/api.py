@@ -241,10 +241,14 @@ class Api:
 
     def _rule_toggle(self, action: str, params: dict) -> dict[str, Any]:
         p = _RuleIdParams.model_validate(params)
-        change = None
-        if self._rules is not None:
-            change = self._rules.enable_rule if action == "enable" else self._rules.disable_rule
-        if change is None or not change(p.id, actor="user", actor_id="user"):
+        if self._rules is None:
+            raise RpcError(APP_ERR_NOT_FOUND, f"rule {p.id} does not exist")
+        if action == "enable":
+            view = self._rules.rule_view(p.id)
+            if view is not None and not view.get("enabled", True):
+                raise RpcError(APP_ERR_INVALID_STATE, f"rule {p.id} is disabled in configuration")
+        change = self._rules.enable_rule if action == "enable" else self._rules.disable_rule
+        if not change(p.id, actor="user", actor_id="user"):
             raise RpcError(APP_ERR_NOT_FOUND, f"rule {p.id} does not exist")
         return {"ok": True}
 

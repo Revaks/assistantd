@@ -670,6 +670,9 @@ class TelegramCommandHandler:
         if len(parts) == 2 and parts[0] in ("enable", "disable"):
             rule_id = parts[1]
             if parts[0] == "enable":
+                view = self._rules.rule_view(rule_id)
+                if view is not None and not view.get("enabled", True):
+                    return f"Ошибка: правило «{rule_id}» отключено в конфигурации (rules.yaml)."
                 ok = self._rules.enable_rule(rule_id, actor="user", actor_id=str(user_id))
                 return f"✅ Правило «{rule_id}» включено." if ok else f"Ошибка: правило «{rule_id}» не найдено."
             ok = self._rules.disable_rule(rule_id, actor="user", actor_id=str(user_id))

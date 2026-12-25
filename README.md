@@ -8,11 +8,11 @@
 
 ### Python-демон (`src/assistantd/`) — Этапы 1–3 (напоминания, мониторинг, правила)
 
-- **Конфигурация** `policy.yaml` и `monitors.yaml` (`$XDG_CONFIG_HOME/assistantd/`): pydantic v2, `extra=forbid`, проверка перекрёстных ссылок и путей скриптов; `reload` по `SIGHUP` и `config.reload` с last-known-good и критическим алертом при ошибке.
+- **Конфигурация** `policy.yaml`, `monitors.yaml` и `rules.yaml` (`$XDG_CONFIG_HOME/assistantd/`): pydantic v2, `extra=forbid`, проверка перекрёстных ссылок и путей скриптов; `reload` по `SIGHUP` и `config.reload` с last-known-good и критическим алертом при ошибке.
 - **Хранилище**: SQLite (12 таблиц из §6.2, WAL, версионированные миграции, файл 0600, каталог 0700), ежедневная retention-очистка (`housekeeping`).
 - **Напоминания**: на интервал (`in: "30m"`) и абсолютное время (`at`), `snooze`/`done`/`cancel`, misfire-правило (просроченные при старте и после простоя), кнопки «Готово»/«Отложить» в Telegram.
 - **Outbox**: ретраи с backoff `5s · 2^n` до 1 часа, максимум 10 попыток, учёт `429 retry_after`, постоянные ошибки → `dead`; дедупликация по `dedup_key`; desktop-канал (`notify-send`, одна попытка) и Telegram.
-- **Telegram-канал**: long polling (aiogram), строгий allowlist `user_id`, только личные чаты, дедупликация `update_id`, токен из `secrets/telegram_token` (0600). Команды: `/status`, `/reminders`, `/monitors`, `/remind in|at …`, `/cancel <id>`, `/run …`, `/sh …`, `/help`.
+- **Telegram-канал**: long polling (aiogram), строгий allowlist `user_id`, только личные чаты, дедупликация `update_id`, токен из `secrets/telegram_token` (0600). Команды: `/status`, `/reminders`, `/monitors`, `/rules`, `/runs`, `/remind in|at …`, `/cancel <id>`, `/run …`, `/sh …`, `/help`.
 - **Ручное управление из Telegram (уровни 2–3)** — см. ниже.
 - **Мониторинг и алерты (Этап 2)** — см. ниже.
 - **Правила и автореакции (Этап 3)** — см. ниже.
@@ -37,9 +37,9 @@
 
 - **`rules.yaml`** (рядом с `policy.yaml`): правила с `when.event: monitor.state_changed` и точным `when.match` по полям события (`monitor_id`, `state`, `previous_state`, `value`, `summary`, `details`, `ts`), режимами `auto | confirm | dry_run`, лимитами (`max_runs`, `per`, `max_consecutive_failures`), общим `timeout` и цепочкой до 20 шагов.
 - **Инструменты**: `notify` (outbox с `severity` и выбором каналов), `run_script` (скрипт из `policy.scripts` в песочнице `systemd-run --user`: `ProtectSystem=strict`, `ReadWritePaths`, `MemoryMax`, `CPUQuota`, `RuntimeMaxSec`, вывод хвостами до `step_max_output_bytes`), `systemctl` (только пары из allowlist `policy.systemctl`, `sudo -n /usr/bin/systemctl …` при `sudo: true`). Шаблоны `{event.<поле>}`, `{definition.id|type}`, `{steps.<имя>.<поле>}` проверяются при загрузке (жёсткий whitelist корней и полей, только прошлые шаги).
-- **Исполнитель**: пул 4 FIFO-воркеров; `on_error: stop|continue`; общий таймаут цепочки прерывает активный шаг и помечает оставшиеся `skipped`; `notify` не блокирует цепочку; каждый шаг пишется в `run_steps` и `audit_log`; прерванные рестартом runs помечаются `interrupted` с алертом.
-- **Предохранители**: скользящий лимит запусков по `runs.started_at` (dry-run и cancelled не считаются; уведомление не чаще раза на окно), дедупликация `rule:{id}:{event_id}`, пропуск при уже активном run, circuit breaker по `max_consecutive_failures` (critical-уведомление, `definition_state.disabled`), возврат только `rules enable`; reload не сбрасывает breaker.
-- **Режимы**: `dry_run` (или `defaults.dry_run: true`) записывает run/шаги `dry_run` без внешних действий; `confirm` создаёт подтверждение и сообщение с кнопками «✅ Выполнить»/«❌ Отмена» (`confirm:<id>:approve|deny`), при отказе/истечении/выключенном Telegram — `cancelled` + аудит.
+- **Исполнитель**: пул 4 FIFO-воркеров; `on_error: stop|continue`; общий таймаут цепочки (в том числе истёкший на границе шагов) завершает run `failed` с `error = "timeout"`, прерывает активный шаг и помечает оставшиеся `skipped`; `notify` не блокирует цепочку; перед выполнением run заново сверяет текущие policy/правило (dry-run превращает его в `dry_run` без действий; отключённое в конфигурации правило или открытый breaker отменяют run с аудитом); каждый шаг пишется в `run_steps` и `audit_log`; неожиданная ошибка воркера помечает run `failed` (аудит `rule.executor_error`) и не роняет пул; прерванные рестартом runs помечаются `interrupted` с алертом.
+- **Предохранители**: скользящий лимит запусков по `runs.started_at` (dry-run и cancelled не считаются; уведомление не чаще раза на окно), дедупликация `rule:{id}:{event_id}`, пропуск при уже активном run, circuit breaker по `max_consecutive_failures` (critical-уведомление, `definition_state.disabled`), возврат только `rules enable`; reload не сбрасывает breaker; `rules enable` для правила с `enabled: false` в `rules.yaml` отклоняется (API `-32002`, Telegram/CLI сообщают, что нужно поправить конфигурацию).
+- **Режимы**: `dry_run` (или `defaults.dry_run: true`) записывает run/шаги `dry_run` без внешних действий; `confirm` создаёт подтверждение и сообщение с кнопками «✅ Выполнить»/«❌ Отмена» (`confirm:<id>:approve|deny`), при отказе/истечении/выключенном Telegram — `cancelled` + аудит. Approve заново проверяет правило (включая неизменность его определения с момента запроса), breaker, лимит, активный run и dry-run; `resolved_at` у `approved` остаётся NULL до завершения run, а при рестарте незавершённые подтверждения становятся `expired` (`interrupted`) с аудитом и сообщением в чат.
 - **Управление и история**: API `rules.list|enable|disable`, `runs.list|get`, `audit.tail`; CLI `assistant rules [list|enable|disable <id>]`, `assistant runs [ID]`, `assistant audit`; Telegram `/rules [list|enable|disable <id>]`, `/runs [n]`. Подробности и примеры — в [RUNNING.md](RUNNING.md#правила-и-автореакции-rulesyaml).
 
 ### Ручное управление из Telegram (уровни 2–3)
@@ -65,7 +65,7 @@
 ### Проверки
 
 ```sh
-.venv/bin/pytest -q          # Python: 1054 теста (живые тесты systemd-run пропускаются без systemd --user)
+.venv/bin/pytest -q          # Python: 1068 тестов (живые тесты systemd-run пропускаются без systemd --user)
 npm test                     # веб-стенд: 92 теста (Vitest)
 npm run typecheck
 npm run lint
@@ -116,6 +116,13 @@ network:
 scripts:
   backup_tmp:
     path: scripts/backup_tmp.sh        # относительно каталога конфигурации, исполняемый файл
+    timeout: 120s
+    sandbox:
+      read_write_paths: ["/tmp"]
+      memory_max: 256M
+      cpu_quota: "50%"
+  cleanup:
+    path: scripts/cleanup.sh           # используется в примере rules.yaml ниже
     timeout: 120s
     sandbox:
       read_write_paths: ["/tmp"]

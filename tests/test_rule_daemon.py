@@ -362,11 +362,91 @@ async def test_confirm_rule_waits_for_button_and_approval_runs_through_daemon(tm
 
         await until(ran, what="the confirmed rule run")
         assert len(fake.calls) == 1
-        assert db_rows(p, "SELECT status FROM pending_confirmations")[0]["status"] == "approved"
+        final_confirmation = db_rows(p, "SELECT status, resolved_at FROM pending_confirmations")[0]
+        assert final_confirmation["status"] == "approved" and final_confirmation["resolved_at"] is not None
         await until(lambda: any("done 0" in item.get("text", "") for item in channel.sent),
                     what="the rule notify step in the chat")
     finally:
         await stopped(d)
+
+
+async def test_restart_interrupts_approved_rule_confirmation(tmp_path, monkeypatch):
+    monkeypatch.setattr(daemon_module, "SHUTDOWN_GRACE", 0.2)
+    monkeypatch.setattr(daemon_module, "SHUTDOWN_CANCEL_WAIT", 0.2)
+    FakeTelegram.made = []
+    monkeypatch.setattr(daemon_module, "TelegramChannel", FakeTelegram)
+    p = paths(tmp_path)
+    backup = age_file(tmp_path / "backup.tar", 7200)
+    write_config(
+        p,
+        policy_yaml=("desktop:\n  enabled: false\ntelegram:\n  allowed_user_ids: [1]\n"
+                     "scripts:\n  cleanup:\n    path: scripts/cleanup.sh\n    timeout: 30s\n"),
+        monitors_yaml=crit_monitor(backup),
+        rules_yaml=RULES.replace("  - id: disk-cleanup\n    when:", "  - id: disk-cleanup\n    mode: confirm\n    when:"),
+    )
+    write_script(p)
+    write_secret(p, "telegram_token", "bot-token-one")
+    fake = FakeExecute()
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def hang(argv, **kw):
+        started.set()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            fake.cancelled = True
+            raise
+        return ManualOutcome(exit_code=0)
+
+    fake.handler = hang
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None, rule_execute=fake)
+    await d.start()
+    try:
+        await until(lambda: FakeTelegram.made and any(
+            item.get("inline_keyboard") for item in FakeTelegram.made[0].sent),
+            what="the confirmation message")
+        channel = FakeTelegram.made[0]
+        button = next(item for item in channel.sent if item.get("inline_keyboard"))[
+            "inline_keyboard"][0][0]["callback_data"]
+        assert await channel.handler.handle_update(
+            update_id=1, user_id=1, chat_id=1, chat_type="private", callback_data=button) is True
+        await until(started.is_set, what="the confirmed run to start")
+        run = db_rows(p, "SELECT id, status FROM runs WHERE def_id = 'disk-cleanup'")[0]
+        assert run["status"] == "running"
+        pending = db_rows(p, "SELECT status, resolved_at FROM pending_confirmations")[0]
+        assert pending["status"] == "approved" and pending["resolved_at"] is None
+    finally:
+        await stopped(d)
+    gate.set()
+    assert fake.cancelled is True
+    assert db_rows(p, "SELECT status FROM runs WHERE id = ?", (run["id"],))[0]["status"] == "running"
+
+    FakeTelegram.made = []
+    d2 = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d2.start()
+    try:
+        await until(lambda: db_rows(
+            p, "SELECT status FROM runs WHERE id = ?", (run["id"],))[0]["status"] == "interrupted",
+            what="the interrupted rule run")
+        await until(lambda: db_rows(
+            p, "SELECT status, resolved_at FROM pending_confirmations")[0]["status"] == "expired",
+            what="the interrupted rule confirmation")
+        confirmation = db_rows(p, "SELECT status, resolved_at FROM pending_confirmations")[0]
+        assert confirmation["status"] == "expired" and confirmation["resolved_at"] is not None
+        audit = db_rows(
+            p, "SELECT result, detail, run_id FROM audit_log "
+               "WHERE action = 'rule.confirm_expired' ORDER BY id")
+        assert audit and (audit[-1]["result"], audit[-1]["detail"], audit[-1]["run_id"]) == (
+            "expired", "interrupted", run["id"])
+        assert [row["id"] for row in db_rows(
+            p, "SELECT id FROM runs WHERE def_id = 'disk-cleanup'")] == [run["id"]]
+        await until(lambda: FakeTelegram.made and any(
+            "исполнение прервано рестартом" in item.get("text", "")
+            for item in FakeTelegram.made[0].sent),
+            what="the interrupted confirmation chat notice")
+    finally:
+        await stopped(d2)
 
 
 async def test_shutdown_cancels_running_rule_step_and_restart_marks_interrupted(tmp_path, monkeypatch):

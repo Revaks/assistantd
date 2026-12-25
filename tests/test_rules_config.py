@@ -288,6 +288,11 @@ def test_config_hash_covers_rules_and_reload_keeps_known_good(tmp_path):
     ("  systemctl_timeout: 0s\n", "systemctl_timeout"),
     ("  step_max_output_bytes: 0\n", "step_max_output_bytes"),
     ("  confirmation_timeout: 0s\n", "confirmation_timeout"),
+    ("  rule_per: 999999999d\n", "rule_per"),
+    ("  confirmation_timeout: 999999999d\n", "confirmation_timeout"),
+    ("  chain_timeout: 999999999d\n", "chain_timeout"),
+    ("  monitor_interval: 999999999d\n", "monitor_interval"),
+    ("  monitor_repeat_every: 999999999d\n", "monitor_repeat_every"),
 ])
 def test_policy_rule_defaults_are_validated(tmp_path, defaults, needle):
     errors = failure(tmp_path, "rules: []\n", policy_yaml=POLICY + "defaults:\n" + defaults)
@@ -323,6 +328,18 @@ def test_hyphenated_step_names_work_in_templates(tmp_path):
     assert parse_template("s={steps.notify-start.status}")[0].name == "notify-start"
     assert render_template("s={steps.notify-start.status}", event={}, definition={},
                            steps={"notify-start": {"status": "succeeded"}}) == "s=succeeded"
+
+
+def test_template_dict_event_fields_render_as_deterministic_json():
+    rendered = render_template(
+        "{event.details}", event={"details": {"path": "/", "b": [1, 2]}},
+        definition={"id": "x", "type": "rule"}, steps={})
+    assert rendered == '{"b":[1,2],"path":"/"}'
+    joined = render_template(
+        "{steps.cleanup.status} {event.details}",
+        event={"details": {"path": "/"}}, definition={},
+        steps={"cleanup": {"status": "succeeded"}})
+    assert joined == 'succeeded {"path":"/"}'
 
 
 def test_template_missing_value_is_a_runtime_error():

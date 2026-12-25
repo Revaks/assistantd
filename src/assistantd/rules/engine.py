@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -42,6 +43,11 @@ def _from_snapshot(snapshot: ConfigSnapshot) -> tuple[PolicyConfig, dict[str, Ru
 
 def _duration_label(seconds: float) -> str:
     return f"{seconds:g}s"
+
+
+def _rule_fingerprint(rule: RuleConfig) -> str:
+    """The definition the user saw in the confirmation message; a reload that changes it invalidates the button."""
+    return hashlib.sha256(rule.model_dump_json().encode("utf-8")).hexdigest()
 
 
 class RuleEngine:
@@ -156,7 +162,8 @@ class RuleEngine:
 
     def _request_confirmation(self, rule: RuleConfig, event: Event, dedup_key: str, now: datetime) -> bool:
         expires = now + parse_duration(self._policy.defaults.confirmation_timeout)
-        payload = {"rule_id": rule.id, "event_id": event.id, "event": event.payload, "dedup_key": dedup_key}
+        payload = {"rule_id": rule.id, "event_id": event.id, "event": event.payload,
+                   "dedup_key": dedup_key, "rule_hash": _rule_fingerprint(rule)}
         confirmation_id = self._confirmations.create(
             kind=RULE_CONFIRM_KIND, def_type=RULE_DEF_TYPE, def_id=rule.id, payload=payload,
             channel="telegram", user_id=0, created_at=now, expires_at=expires)
@@ -210,6 +217,12 @@ class RuleEngine:
                     self._audit_confirm(confirmation, "rule.confirm_denied", "denied", "rule_unavailable",
                                         actor="user", actor_id=str(user_id), run_id=run_id)
                 return "Ошибка: правило больше недоступно.", False
+            if payload.get("rule_hash") != _rule_fingerprint(rule):
+                if self._confirmations.claim(confirmation_id, DENIED, now=now):
+                    run_id = self._cancelled_from_payload(confirmation.def_id, payload, now, "rule changed")
+                    self._audit_confirm(confirmation, "rule.confirm_denied", "denied", "rule_changed",
+                                        actor="user", actor_id=str(user_id), run_id=run_id)
+                return "Ошибка: правило изменилось после запроса подтверждения — запросите заново.", False
             state = self._definitions.get(RULE_DEF_TYPE, rule.id)
             if state is not None and state.disabled:
                 if self._confirmations.claim(confirmation_id, DENIED, now=now):
@@ -227,25 +240,48 @@ class RuleEngine:
                     self._audit_confirm(confirmation, "rule.confirm_denied", "denied", "duplicate",
                                         actor="user", actor_id=str(user_id))
                 return "Ошибка: запуск уже был выполнен.", False
+            max_runs, per_seconds, _max_failures = effective_rule_limits(rule, self._policy)
+            since = now - timedelta(seconds=per_seconds)
+            started = self._runs.count_started_since(RULE_DEF_TYPE, rule.id, since)
+            if started >= max_runs:
+                if self._confirmations.claim(confirmation_id, DENIED, now=now):
+                    run_id = self._cancelled_from_payload(confirmation.def_id, payload, now, "rate_limited")
+                    self._audit_confirm(confirmation, "rule.confirm_denied", "denied", "rate_limited",
+                                        actor="user", actor_id=str(user_id), run_id=run_id)
+                    self._audit_rule(rule, "rule.rate_limited", "rate_limited",
+                                     detail=f"{started}/{max_runs} за {_duration_label(per_seconds)}",
+                                     run_id=run_id)
+                    self._rate_limited_notice(rule, max_runs, per_seconds, now)
+                return "Ошибка: превышен лимит запусков правила — повторите позже.", False
+            active = self._runs.active_for(RULE_DEF_TYPE, rule.id)
+            if active is not None:
+                if self._confirmations.claim(confirmation_id, DENIED, now=now):
+                    run_id = self._cancelled_from_payload(confirmation.def_id, payload, now, "already_running")
+                    self._audit_confirm(confirmation, "rule.confirm_denied", "denied", "already_running",
+                                        actor="user", actor_id=str(user_id), run_id=run_id)
+                    self._audit_rule(rule, "rule.already_running", "already_running",
+                                     detail=f"run {active.id} is {active.status}", run_id=run_id)
+                return "Ошибка: правило уже выполняется.", False
             if not self._confirmations.claim(confirmation_id, APPROVED, now=now):
                 return "Ошибка: подтверждение уже обработано или истекло.", False
-            self._confirmations.finish(confirmation_id, now=now)
-            if self._policy.defaults.dry_run:
+            if self._policy.defaults.dry_run or rule.mode == "dry_run":
                 run_id = self._create_dry_run(rule, event_id if isinstance(event_id, int) else None,
                                               event, dedup_key, now)
+                self._confirmations.finish(confirmation_id, now=now)
                 self._audit_confirm(confirmation, "rule.confirm_approved", "ok", "dry_run",
                                     actor="user", actor_id=str(user_id), run_id=run_id)
                 return f"🧪 Правило «{rule.id}» подтверждено, но включён dry_run — запуск не выполнялся.", False
             run_id = self._runs.create(
                 def_type=RULE_DEF_TYPE, def_id=rule.id, trigger_type="event",
                 trigger_event_id=event_id if isinstance(event_id, int) else None,
-                dedup_key=dedup_key, status="queued", params={"event": event}, created_at=now)
+                dedup_key=dedup_key, status="queued",
+                params={"event": event, "confirmation_id": confirmation_id}, created_at=now)
             self._audit_confirm(confirmation, "rule.confirm_approved", "ok", f"confirmation {confirmation_id}",
                                 actor="user", actor_id=str(user_id), run_id=run_id)
             return f"▶️ Запускаю правило «{rule.id}»…", True
 
     def expire_confirmations(self, now: datetime) -> int:
-        """Expire overdue rule confirmations and any interrupted approved ones; returns how many."""
+        """Expire overdue pending rule confirmations; approved in-flight rows are finished by the executor."""
         expired = 0
         with self._db.transaction():
             for confirmation in self._confirmations.overdue_pending(
@@ -253,11 +289,39 @@ class RuleEngine:
                 if self._confirmations.mark_expired(confirmation.id, now=now):
                     self._expire_confirmation(confirmation, now, "expired")
                     expired += 1
-            for confirmation in self._confirmations.unfinished_approved(kinds=(RULE_CONFIRM_KIND,)):
-                if self._confirmations.mark_interrupted(confirmation.id, now=now):
-                    self._expire_confirmation(confirmation, now, "interrupted")
-                    expired += 1
         return expired
+
+    def interrupt_confirmations(self, now: datetime) -> int:
+        """Startup recovery (spec §12.1): expire approved confirmations whose run did not finish."""
+        interrupted = 0
+        with self._db.transaction():
+            for confirmation in self._confirmations.unfinished_approved(kinds=(RULE_CONFIRM_KIND,)):
+                run = self._linked_run(confirmation)
+                if run is not None and run.status in ("queued", "running"):
+                    continue                          # still in flight, not a restart leftover
+                if self._confirmations.mark_interrupted(confirmation.id, now=now):
+                    self._interrupt_confirmation(confirmation, run, now)
+                    interrupted += 1
+        return interrupted
+
+    def _linked_run(self, confirmation: Confirmation) -> Any:
+        data = confirmation.payload if isinstance(confirmation.payload, dict) else {}
+        dedup_key = data.get("dedup_key")
+        if not isinstance(dedup_key, str):
+            event_id = data.get("event_id") if isinstance(data.get("event_id"), int) else None
+            dedup_key = f"rule:{confirmation.def_id}:{event_id}"
+        return self._runs.find_by_dedup_key(dedup_key)
+
+    def _interrupt_confirmation(self, confirmation: Confirmation, run: Any, now: datetime) -> None:
+        run_id = None if run is None else run.id
+        if run_id is None:
+            run_id = self._cancelled_from_payload(confirmation.def_id, confirmation.payload, now, "interrupted")
+        self._audit_confirm(confirmation, "rule.confirm_expired", "expired", "interrupted",
+                            actor="system", actor_id=None, run_id=run_id)
+        if self._telegram_enabled():
+            text = (f"⌛ Подтверждение #{confirmation.id} правила «{confirmation.def_id}»: "
+                    "исполнение прервано рестартом, результат неизвестен.")
+            self._outbox.enqueue(channel="telegram", payload={"text": text}, now=now)
 
     def _expire_confirmation(self, confirmation: Confirmation, now: datetime, reason: str) -> None:
         run_id = self._cancelled_from_payload(confirmation.def_id, confirmation.payload, now, reason)
@@ -388,7 +452,8 @@ class RuleEngine:
         return data
 
     def enable_rule(self, rule_id: str, *, actor: str = "user", actor_id: str | None = "user") -> bool:
-        if rule_id not in self._config:
+        rule = self._config.get(rule_id)
+        if rule is None or not rule.enabled:
             return False
         with self._db.transaction():
             self._definitions.reset(RULE_DEF_TYPE, rule_id)

@@ -214,10 +214,23 @@ rules:
         args: {text: "Очистка завершена (код {steps.cleanup.exit_code})"}
 ```
 
-Поля правила: `enabled` (true), `mode` (auto), `when.event` (`monitor.state_changed`), `when.match` (поля события: `monitor_id`, `state`, `previous_state`, `value`, `summary`, `details`, `ts`), `limits` (`max_runs` из `defaults.rule_max_runs`=5, `per` из `defaults.rule_per`=1h, `max_consecutive_failures` из `defaults.rule_max_consecutive_failures`=3), `timeout` (из `defaults.chain_timeout`=10m), `steps` (1..20). `id` — `^[a-z][a-z0-9_-]{1,63}$`, уникален. Шаги: `name?` (`^[a-z][a-z0-9_-]*$`, уникально; без имени — `step_1`, `step_2`, …), `tool`, `args`, `on_error: stop|continue` (stop).
+Скрипт `cleanup` из примера должен быть описан в `policy.yaml` (иначе загрузка правил вернёт `unknown script 'cleanup'`):
+
+```yaml
+scripts:
+  cleanup:
+    path: scripts/cleanup.sh
+    timeout: 120s
+    sandbox:
+      read_write_paths: ["/tmp"]
+      memory_max: 256M
+      cpu_quota: "50%"
+```
+
+Поля правила: `enabled` (true), `mode` (auto), `when.event` (`monitor.state_changed`), `when.match` (поля события: `monitor_id`, `state`, `previous_state`, `value`, `summary`, `details`, `ts`), `limits` (`max_runs` из `defaults.rule_max_runs`=5, `per` из `defaults.rule_per`=1h, `max_consecutive_failures` из `defaults.rule_max_consecutive_failures`=3), `timeout` (из `defaults.chain_timeout`=10m), `steps` (1..20). `id` — `^[a-z][a-z0-9_-]{1,63}$`, уникален. Шаги: `name?` (`^[a-z][a-z0-9_-]*$`, уникально; без имени — `step_1`, `step_2`, …), `tool`, `args`, `on_error: stop|continue` (stop). Длительности в `policy.yaml` ограничены 10 годами.
 
 Шаблоны `args` (проверяются при загрузке, при выполнении ошибка рендера = ошибка шага; фигурные скобки в литералах не используются, format specs/conversions запрещены):
-- `{event.<поле>}` — поле события;
+- `{event.<поле>}` — поле события; словари (например, `{event.details}`) подставляются детерминированным JSON;
 - `{definition.id}`, `{definition.type}` (`rule`);
 - `{steps.<имя>.<поле>}` — только для более ранних шагов; поля `status`, `exit_code`, `stdout_tail`, `stderr_tail`, `error`, `duration_ms`.
 
@@ -234,18 +247,18 @@ rules:
 1. Включённые правила с совпавшим `when.match` перебираются по порядку; проверки идут в порядке: breaker (`definition_state.disabled`), лимит частоты, дедупликация `rule:{id}:{event_id}`, уже активный run (`queued`/`running`).
 2. Лимит — скользящее окно по `runs.started_at` (учитываются только реально запущенные runs; `dry_run` и `cancelled` не считаются). Превышение: запуск не создаётся, аудит `rule.rate_limited` (result `rate_limited`), одно warning-уведомление на окно (dedup по `rule_id` + начало окна и каналу).
 3. `mode: dry_run` или `defaults.dry_run: true` — создаётся run `dry_run` и шаги `dry_run` с отрендеренными args, без выполнения и внешних действий; аудит `rule.dry_run`.
-4. `mode: confirm` — создаётся `pending_confirmations` (`kind = rule`, `def_type = rule`) со сроком `defaults.confirmation_timeout` (10m) и сообщение в Telegram с кнопками «✅ Выполнить»/«❌ Отмена» (`confirm:<id>:approve|deny`). Approve создаёт run `queued` (после перепроверки: правило ещё существует/включено, не отключено breaker, нет дубликата; если включён `defaults.dry_run` — создаётся `dry_run`); deny/истечение/недоступность Telegram создают run `cancelled` и аудит. Просроченные подтверждения гасятся при нажатии, при входящих обновлениях Telegram, при старте и watchdog-циклом. Если Telegram не настроен — fail-closed: `cancelled` + аудит `rule.confirm_unavailable`.
+4. `mode: confirm` — создаётся `pending_confirmations` (`kind = rule`, `def_type = rule`) со сроком `defaults.confirmation_timeout` (10m), отпечатком правила `rule_hash` в payload и сообщением в Telegram с кнопками «✅ Выполнить»/«❌ Отмена» (`confirm:<id>:approve|deny`). Approve создаёт run `queued` после перепроверки: правило ещё существует/включено и не изменилось после запроса (иначе `denied`/`rule_changed`), не отключено breaker, нет дубликата, не превышен лимит частоты и нет уже активного run этого правила; если включён `defaults.dry_run` или `mode: dry_run` — создаётся `dry_run`. `resolved_at` у `approved` остаётся NULL до завершения run (executor выставляет его атомарно с фиксацией результата; для мгновенного `dry_run` — сразу). Deny/истечение/недоступность Telegram/отказ при approve создают run `cancelled` и аудит. Просроченные `pending` гасятся при нажатии, при входящих обновлениях Telegram, при старте и watchdog-циклом; активные `approved` с идущим run эти проверки не трогают. Если Telegram не настроен — fail-closed: `cancelled` + аудит `rule.confirm_unavailable`.
 5. `mode: auto` — создаётся run `queued`; executor забирает его из FIFO-очереди (пул 4 воркера).
 
-Выполнение: перед каждым шагом рендерятся args; шаг пишет строку в `run_steps` и запись в `audit_log` (actor `rule`, actor_id = id правила, action `rule.<tool>`, run_id). `on_error: stop` — оставшиеся шаги `skipped`, run `failed`; `on_error: continue` — выполнение продолжается, run `failed`, если упал хотя бы один шаг. Общий таймаут прерывает активный шаг (для `run_script` юнит останавливается), остальные шаги `skipped`, run `failed` с `error = "timeout"`. Run, бывший `queued`/`running` при падении/остановке демона, при старте помечается `interrupted` (шаги без завершения — `failed`/`interrupted`), отправляется алерт; автоповтора нет.
+Выполнение: перед каждым шагом рендерятся args; шаг пишет строку в `run_steps` и запись в `audit_log` (actor `rule`, actor_id = id правила, action `rule.<tool>`, run_id). Перед началом run executor заново сверяет текущие конфигурацию и policy: `defaults.dry_run` или `mode: dry_run` превращают queued run в `dry_run` (рендер шагов, без действий и уведомлений); правило, выключенное в `rules.yaml`, отменяет run (`cancelled`, error `rule disabled`, аудит `rule.disabled_skip`); открытый breaker — `cancelled`, error `breaker_open`, аудит `rule.breaker_open`; связанное подтверждение при этом получает `resolved_at`. `on_error: stop` — оставшиеся шаги `skipped`, run `failed`; `on_error: continue` — выполнение продолжается, run `failed`, если упал хотя бы один шаг. Общий таймаут (включая истёкший на границе шагов) прерывает активный шаг (для `run_script` юнит останавливается), остальные шаги `skipped`, run `failed` с `error = "timeout"` и учитывается breaker. Неожиданная ошибка воркера помечает run `failed` (`internal error: <тип>`), незавершённые шаги — `failed`, пишет аудит `rule.executor_error`, обновляет breaker и не убивает воркер. Run, бывший `queued`/`running` при падении/остановке демона, при старте помечается `interrupted` (шаги без завершения — `failed`/`interrupted`), отправляется алерт; подтверждение с таким run становится `expired` (`interrupted`) с аудитом и сообщением в чат; автоповтора нет.
 
-Breaker: при `failed` `consecutive_failures += 1`, при `succeeded` — сброс в 0; при достижении `max_consecutive_failures` правило отключается (`definition_state.disabled = 1`, причина `consecutive_failures`), уходит critical-уведомление и аудит `rule.breaker_opened`; события по нему пропускаются с аудитом `rule.breaker_open`. Включить обратно может только `assistant rules enable <id>` / `/rules enable <id>` / API `rules.enable` (сбрасывает счётчик и disabled); reload конфигурации отключённое правило не включает. `rules disable` отключает правило вручную (причина `manual`).
+Breaker: при `failed` `consecutive_failures += 1`, при `succeeded` — сброс в 0; при достижении `max_consecutive_failures` правило отключается (`definition_state.disabled = 1`, причина `consecutive_failures`), уходит critical-уведомление и аудит `rule.breaker_opened`; события по нему пропускаются с аудитом `rule.breaker_open`. Включить обратно может только `assistant rules enable <id>` / `/rules enable <id>` / API `rules.enable` (сбрасывает счётчик и disabled); reload конфигурации отключённое правило не включает. Если правило выключено в самом `rules.yaml` (`enabled: false`), команда включения отклоняется (API `-32002`, Telegram/CLI сообщают об ошибке) — нужно изменить `rules.yaml` и сделать reload. `rules disable` отключает правило вручную (причина `manual`).
 
 Просмотр и управление:
 - API: `rules.list`, `rules.enable {id}`, `rules.disable {id}`, `runs.list {limit?, def_type?, def_id?}`, `runs.get {id}` (со шагами), `audit.tail {limit?}` (новые сначала).
 - CLI: `assistant rules [list]`, `assistant rules enable|disable <id>`, `assistant runs [ID] [--limit N]`, `assistant audit [--limit N]`.
 - Telegram: `/rules` (`/rules enable|disable <id>`), `/runs [n]` (n от 1 до 30, по умолчанию 10).
-- Статусы run: `queued`, `running`, `succeeded`, `failed`, `interrupted`, `dry_run`, `cancelled`; шагов: `succeeded`, `failed`, `skipped`, `dry_run`. Аудит: `rule.queued`, `rule.dry_run`, `rule.confirm_requested|approved|denied|expired|unavailable`, `rule.rate_limited`, `rule.breaker_open|opened`, `rule.already_running`, `rule.dedup_skipped`, `rule.notify|run_script|systemctl`, `rule.enable|disable`.
+- Статусы run: `queued`, `running`, `succeeded`, `failed`, `interrupted`, `dry_run`, `cancelled`; шагов: `succeeded`, `failed`, `skipped`, `dry_run`. Аудит: `rule.queued`, `rule.dry_run`, `rule.confirm_requested|approved|denied|expired|unavailable`, `rule.rate_limited`, `rule.breaker_open|opened`, `rule.disabled_skip`, `rule.executor_error`, `rule.already_running`, `rule.dedup_skipped`, `rule.notify|run_script|systemctl`, `rule.enable|disable`.
 
 ## Чего здесь сознательно нет
 

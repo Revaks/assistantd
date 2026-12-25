@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import string
 from dataclasses import dataclass
 from typing import Any
@@ -97,6 +98,14 @@ class _Fields:
             raise TemplateError(f"missing template value: {name}")
         value = self._values[name]
         return _Fields(value) if isinstance(value, dict) else value
+
+    def __str__(self) -> str:
+        return json.dumps(self._values, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    def __format__(self, format_spec: str) -> str:
+        if format_spec:
+            raise TemplateError("format specs are not allowed in templates")
+        return str(self)
 
 
 def render_template(

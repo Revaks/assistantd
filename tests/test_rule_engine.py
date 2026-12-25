@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from assistantd.audit import AuditLogger
 from assistantd.bus import Event
 from assistantd.config.loader import ConfigLoader
-from assistantd.rules.engine import RULE_CONFIRM_KIND, RuleEngine
+from assistantd.rules.engine import RULE_CONFIRM_KIND, RuleEngine, _rule_fingerprint
 from assistantd.store.confirmations import APPROVED, DENIED, EXPIRED, PENDING, ConfirmationRepo
 from assistantd.store.db import Database
 from assistantd.store.definitions import DISABLED_MANUALLY, DefinitionStateRepo
@@ -301,7 +301,8 @@ def test_confirm_mode_request_and_approve_creates_run_once(tmp_path):
         RULE_CONFIRM_KIND, "rule", "disk-cleanup", "telegram", PENDING)
     assert row.expires_at == T0 + timedelta(minutes=10)
     assert row.payload == {"rule_id": "disk-cleanup", "event_id": 3, "event": EVENT,
-                           "dedup_key": "rule:disk-cleanup:3"}
+                           "dedup_key": "rule:disk-cleanup:3",
+                           "rule_hash": _rule_fingerprint(s.snapshot.rules[0])}
     sent = msgs(s)
     assert len(sent) == 1 and sent[0][0] == "telegram"
     message = sent[0][1]
@@ -317,10 +318,11 @@ def test_confirm_mode_request_and_approve_creates_run_once(tmp_path):
     reply, wake = s.engine.confirm_decision(row.id, "approve", user_id=7, now=T0 + timedelta(minutes=1))
     assert "disk-cleanup" in reply and wake is True
     decided = s.confirmations.get(row.id)
-    assert decided.status == APPROVED and decided.resolved_at == T0 + timedelta(minutes=1)
+    assert decided.status == APPROVED and decided.resolved_at is None
     runs = s.runs.list()
     assert len(runs) == 1 and runs[0].status == "queued" and runs[0].dedup_key == "rule:disk-cleanup:3"
-    assert runs[0].trigger_event_id == 3 and runs[0].params == {"event": EVENT}
+    assert runs[0].trigger_event_id == 3
+    assert runs[0].params == {"event": EVENT, "confirmation_id": row.id}
     assert actions(s)[-1][:5] == ("rule.confirm_approved", "user", "7", "disk-cleanup", "ok")
     # repeated clicks never create a second run
     reply2, wake2 = s.engine.confirm_decision(row.id, "approve", user_id=7, now=T0 + timedelta(minutes=2))
@@ -367,15 +369,127 @@ def test_unfinished_approved_rule_confirmation_is_recovered_as_interrupted(tmp_p
     yaml = AUTO.replace("    when:", "    mode: confirm\n    when:")
     s = build(tmp_path, yaml)
     s.engine.handle_event(event(1))
+    reply, wake = s.engine.confirm_decision(1, "approve", user_id=7, now=T0 + timedelta(seconds=1))
+    assert wake is True
+    run = s.runs.find_by_dedup_key("rule:disk-cleanup:1")
+    assert run.status == "queued"
+    row = s.confirmations.get(1)
+    assert row.status == APPROVED and row.resolved_at is None
+    # an in-flight approved confirmation is never expired by watchdog/update expiry or startup recovery
+    assert s.engine.expire_confirmations(T0 + timedelta(minutes=30)) == 0
+    assert s.engine.interrupt_confirmations(T0 + timedelta(minutes=30)) == 0
+    assert s.confirmations.get(1).status == APPROVED and s.confirmations.get(1).resolved_at is None
     with s.db.transaction():
-        assert s.confirmations.claim(1, APPROVED, now=T0) is True     # a crash between claim and finish
-    assert s.engine.expire_confirmations(T0 + timedelta(seconds=5)) == 1
+        assert s.runs.claim_next(T0 + timedelta(seconds=2)) is not None
+        s.db.conn.execute(
+            "UPDATE runs SET status = 'interrupted', error = 'interrupted', finished_at = ? WHERE id = ?",
+            (format_utc(T0 + timedelta(seconds=5)), run.id))
+    assert s.engine.interrupt_confirmations(T0 + timedelta(seconds=5)) == 1
     row = s.confirmations.get(1)
     assert row.status == EXPIRED and row.resolved_at == T0 + timedelta(seconds=5)
-    run = s.runs.find_by_dedup_key("rule:disk-cleanup:1")
-    assert run.status == "cancelled" and run.error == "interrupted"
     assert actions(s)[-1][:6] == (
         "rule.confirm_expired", "system", None, "disk-cleanup", "expired", "interrupted")
+    assert actions(s)[-1][6] == run.id
+    assert any(item[0] == "telegram" and "исполнение прервано рестартом" in item[1]["text"]
+               for item in msgs(s))
+
+    # a crash after claim but before the run row was created still leaves a visible cancelled run
+    s2 = build(tmp_path / "no-run", yaml)
+    s2.engine.handle_event(event(1))
+    with s2.db.transaction():
+        assert s2.confirmations.claim(1, APPROVED, now=T0) is True
+    assert s2.engine.interrupt_confirmations(T0 + timedelta(seconds=5)) == 1
+    cancelled = s2.runs.find_by_dedup_key("rule:disk-cleanup:1")
+    assert cancelled.status == "cancelled" and cancelled.error == "interrupted"
+    assert actions(s2)[-1][:6] == (
+        "rule.confirm_expired", "system", None, "disk-cleanup", "expired", "interrupted")
+
+
+def test_confirm_approval_rejects_changed_rule_definition(tmp_path):
+    yaml = AUTO.replace("    when:", "    mode: confirm\n    when:")
+    s = build(tmp_path / "changed", yaml)
+    s.engine.handle_event(event(1))
+    (s.config_dir / "rules.yaml").write_text(yaml.replace("Диск {event.value}%", "Диск {event.value} %"))
+    s.engine.reload(s.loader.reload())
+    reply, wake = s.engine.confirm_decision(1, "approve", user_id=7, now=T0 + timedelta(seconds=1))
+    assert "изменилось" in reply and wake is False
+    assert s.confirmations.get(1).status == DENIED
+    run = s.runs.find_by_dedup_key("rule:disk-cleanup:1")
+    assert run.status == "cancelled" and run.error == "rule changed"
+    assert actions(s)[-1][:5] == ("rule.confirm_denied", "user", "7", "disk-cleanup", "denied")
+    assert actions(s)[-1][5] == "rule_changed"
+
+    # switching confirm -> dry_run while the request is pending invalidates the old button
+    s2 = build(tmp_path / "mode", yaml)
+    s2.engine.handle_event(event(1))
+    (s2.config_dir / "rules.yaml").write_text(yaml.replace("mode: confirm", "mode: dry_run"))
+    s2.engine.reload(s2.loader.reload())
+    reply, wake = s2.engine.confirm_decision(1, "approve", user_id=7, now=T0 + timedelta(seconds=1))
+    assert wake is False and "изменилось" in reply
+    run = s2.runs.find_by_dedup_key("rule:disk-cleanup:1")
+    assert run.status == "cancelled" and run.error == "rule changed"
+    assert s2.engine.rule_view("disk-cleanup")["mode"] == "dry_run"
+
+
+def test_confirm_approval_rechecks_active_run_and_rate_limit(tmp_path):
+    active_yaml = """rules:
+  - id: guarded
+    mode: confirm
+    when: {event: monitor.state_changed, match: {monitor_id: disk-root}}
+    steps: [{name: notify, tool: notify, args: {text: hi}}]
+"""
+    s = build(tmp_path / "active", active_yaml)
+    s.engine.handle_event(event(1))
+    s.engine.handle_event(event(2))
+    assert [s.confirmations.get(1).status, s.confirmations.get(2).status] == [PENDING, PENDING]
+    reply1, wake1 = s.engine.confirm_decision(1, "approve", user_id=7, now=T0 + timedelta(seconds=1))
+    assert wake1 is True and s.runs.find_by_dedup_key("rule:guarded:1").status == "queued"
+    reply2, wake2 = s.engine.confirm_decision(2, "approve", user_id=7, now=T0 + timedelta(seconds=2))
+    assert "уже выполняется" in reply2 and wake2 is False
+    assert s.confirmations.get(2).status == DENIED
+    second = s.runs.find_by_dedup_key("rule:guarded:2")
+    assert second.status == "cancelled" and second.error == "already_running"
+    denied = [row for row in actions(s) if row[0] == "rule.confirm_denied"][-1]
+    assert denied[:5] == ("rule.confirm_denied", "user", "7", "guarded", "denied")
+    assert denied[5] == "already_running" and denied[6] == second.id
+    assert any(row[0] == "rule.already_running" and row[4] == "already_running"
+               for row in actions(s))
+    assert len([run for run in s.runs.list() if run.status == "queued"]) == 1
+
+    rate_yaml = """rules:
+  - id: limited
+    mode: confirm
+    limits: {max_runs: 1, per: 1h}
+    when: {event: monitor.state_changed, match: {monitor_id: disk-root}}
+    steps: [{name: notify, tool: notify, args: {text: hi}}]
+"""
+    s2 = build(tmp_path / "rate", rate_yaml)
+    s2.engine.handle_event(event(1))
+    with s2.db.transaction():
+        s2.runs.create(def_type="rule", def_id="limited", trigger_type="event", created_at=T0,
+                       status="succeeded", started_at=T0 + timedelta(minutes=1))
+    reply, wake = s2.engine.confirm_decision(1, "approve", user_id=7, now=T0 + timedelta(minutes=2))
+    assert "лимит" in reply and wake is False
+    assert s2.confirmations.get(1).status == DENIED
+    run = s2.runs.find_by_dedup_key("rule:limited:1")
+    assert run.status == "cancelled" and run.error == "rate_limited"
+    assert any(row[0] == "rule.confirm_denied" and row[5] == "rate_limited" for row in actions(s2))
+    assert any(row[0] == "rule.rate_limited" and row[4] == "rate_limited" for row in actions(s2))
+    assert any(item[0] == "desktop" and "превышен лимит" in item[1]["text"] for item in msgs(s2))
+
+
+def test_enable_rejects_rule_disabled_in_configuration(tmp_path):
+    yaml = AUTO + """  - id: quiet
+    enabled: false
+    when: {event: monitor.state_changed}
+    steps: [{tool: notify, args: {text: quiet}}]
+"""
+    s = build(tmp_path, yaml)
+    with s.db.transaction():
+        s.definitions.disable("rule", "quiet")
+    assert s.engine.enable_rule("quiet", actor="user", actor_id="42") is False
+    assert s.definitions.get("rule", "quiet").disabled is True
+    assert not any(row[0] == "rule.enable" for row in actions(s))
 
 
 def test_confirm_without_telegram_fails_closed_with_cancelled_run(tmp_path):
@@ -426,6 +540,8 @@ def test_approve_revalidates_rule_disabled_and_dry_run(tmp_path):
     assert "dry_run" in reply and wake is False
     run = s3.runs.find_by_dedup_key("rule:disk-cleanup:1")
     assert run.status == "dry_run" and s3.runs.steps(run.id)[0].status == "dry_run"
+    decided_dry = s3.confirmations.get(1)
+    assert decided_dry.status == APPROVED and decided_dry.resolved_at == T0 + timedelta(seconds=1)
     assert actions(s3)[-1][:6] == (
         "rule.confirm_approved", "user", "7", "disk-cleanup", "ok", "dry_run")
 

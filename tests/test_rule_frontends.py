@@ -162,6 +162,10 @@ async def test_rules_api_list_enable_disable_and_errors(tmp_path):
     assert (await call(s.dispatcher, "rules.enable", {"id": "missing"}))["error"]["code"] == -32001
     assert (await call(s.dispatcher, "rules.disable", {"id": "missing"}))["error"]["message"] == (
         "rule missing does not exist")
+    config_disabled = await call(s.dispatcher, "rules.enable", {"id": "quiet-rule"})
+    assert config_disabled["error"]["code"] == -32002
+    assert "disabled in configuration" in config_disabled["error"]["message"]
+    assert s.definitions.get("rule", "quiet-rule") is None
     for params in ({"bogus": 1}, {"id": 5}, {"id": ""}):
         assert (await call(s.dispatcher, "rules.enable", params))["error"]["code"] == -32602
     assert (await call(s.dispatcher, "rules.list", {"x": 1}))["error"]["code"] == -32602
@@ -337,6 +341,9 @@ async def test_telegram_rules_list_enable_disable_and_runs(tmp_path):
     assert s.definitions.get("rule", "disk-cleanup").disabled is False
     assert await send(s, 4, "/rules enable missing") is True
     assert "не найдено" in replies(s)[-1]
+    assert await send(s, 11, "/rules enable quiet-rule") is True
+    assert "отключено в конфигурации" in replies(s)[-1]
+    assert s.definitions.get("rule", "quiet-rule") is None
     assert await send(s, 5, "/rules bogus") is True
     assert "Ошибка" in replies(s)[-1]
 
