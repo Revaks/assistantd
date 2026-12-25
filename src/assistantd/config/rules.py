@@ -1,5 +1,7 @@
 """rules.yaml models (spec §5.4): strict rule chains, tool args and match conditions."""
 
+import hashlib
+import json
 import math
 from typing import Annotated, Any, Literal, Union
 
@@ -138,6 +140,14 @@ class RuleConfig(_Model):
 
 class RulesDocument(_Model):
     rules: list[RuleConfig] = Field(default_factory=list)
+
+
+def rule_fingerprint(rule: RuleConfig) -> str:
+    """Stable identity of a rule's behavior (steps/when/limits/timeout/mode); `enabled` is operational."""
+    data = rule.model_dump(mode="json")
+    data.pop("enabled", None)
+    canonical = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def step_name(step: Any, index: int) -> str:

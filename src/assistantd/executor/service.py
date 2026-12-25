@@ -21,6 +21,7 @@ from ..config.rules import (
     RuleStep,
     effective_rule_limits,
     effective_rule_timeout,
+    rule_fingerprint,
     step_name,
 )
 from ..manual_run import ManualOutcome, execute_command, script_properties, systemd_run_argv
@@ -171,7 +172,7 @@ class RunExecutor:
                 raise
             except Exception as exc:
                 log.exception("executor: run %s failed unexpectedly", run.id)
-                self._handle_crashed_run(run, exc)
+                self._safe_handle_crashed_run(run, exc)
         finally:
             self._busy -= 1
 
@@ -200,6 +201,15 @@ class RunExecutor:
         if rule is None:
             with self._db.transaction():
                 self._runs.finish(run.id, "failed", now=now, error="rule not found")
+                self._finish_linked_confirmation(run, now=now)
+            return
+        pinned = params.get("rule_hash")
+        if isinstance(pinned, str) and pinned != rule_fingerprint(rule):
+            with self._db.transaction():
+                self._runs.finish(run.id, "cancelled", now=now, error="rule changed")
+                self._audit.write(
+                    actor=RULE_DEF_TYPE, actor_id=rule.id, action="rule.rule_changed", target=rule.id,
+                    result="cancelled", detail="rule_changed", run_id=run.id)
                 self._finish_linked_confirmation(run, now=now)
             return
         state = self._definitions.get(RULE_DEF_TYPE, rule.id)
@@ -311,7 +321,7 @@ class RunExecutor:
                     run_id=run.id, step_index=index, name=name, tool=step.tool, args=rendered,
                     status="dry_run", now=now, error=error)
                 steps_context[name] = _step_context("dry_run", error=error, duration_ms=0)
-            self._runs.finish(run.id, "dry_run", now=now, error=None)
+            self._runs.finish(run.id, "dry_run", now=now, error=None, clear_started=True)
             self._audit.write(
                 actor=RULE_DEF_TYPE, actor_id=rule.id, action="rule.dry_run", target=rule.id,
                 result="dry_run", detail=f"run {run.id}", run_id=run.id)
@@ -344,6 +354,26 @@ class RunExecutor:
         confirmation_id = self._linked_confirmation_id(run)
         if confirmation_id is not None:
             self._confirmations.finish(confirmation_id, now=now)
+
+    def _safe_handle_crashed_run(self, run: Run, exc: Exception) -> None:
+        try:
+            self._handle_crashed_run(run, exc)
+        except Exception:
+            log.exception("executor: crash recovery failed for run %s; recording minimal failure", run.id)
+            try:
+                now = self._now()
+                error = redact_text(f"internal error: {type(exc).__name__}")
+                with self._db.transaction():
+                    self._db.conn.execute(
+                        "UPDATE run_steps SET status = 'failed', error = ?, finished_at = ? "
+                        "WHERE run_id = ? AND finished_at IS NULL", (error, format_utc(now), run.id))
+                    self._runs.finish(run.id, "failed", now=now, error=error)
+                    self._finish_linked_confirmation(run, now=now)
+                    self._audit.write(
+                        actor=RULE_DEF_TYPE, actor_id=run.def_id, action="rule.executor_error",
+                        target=run.def_id, result="error", detail=type(exc).__name__, run_id=run.id)
+            except Exception:
+                log.exception("executor: could not record failed run %s", run.id)
 
     def _handle_crashed_run(self, run: Run, exc: Exception) -> None:
         now = self._now()

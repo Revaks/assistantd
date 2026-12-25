@@ -208,12 +208,17 @@ class RunRepo:
             return None
         return self.get(row["id"])
 
-    def finish(self, run_id: str, status: str, *, now: datetime, error: str | None = None) -> bool:
+    def finish(
+        self, run_id: str, status: str, *, now: datetime, error: str | None = None,
+        clear_started: bool = False,
+    ) -> bool:
         if status not in ("succeeded", "failed", "interrupted", "cancelled", "dry_run"):
             raise ValueError(f"unexpected final run status: {status}")
         cursor = self._db.conn.execute(
-            "UPDATE runs SET status = ?, error = ?, finished_at = ? WHERE id = ? AND status = 'running'",
-            (status, error, format_utc(now), run_id))
+            "UPDATE runs SET status = ?, error = ?, "
+            "started_at = CASE WHEN ? THEN NULL ELSE started_at END, finished_at = ? "
+            "WHERE id = ? AND status = 'running'",
+            (status, error, int(clear_started), format_utc(now), run_id))
         return cursor.rowcount == 1
 
     # --- steps ---------------------------------------------------------------

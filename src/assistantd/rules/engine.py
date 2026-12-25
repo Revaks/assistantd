@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import logging
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -17,6 +16,7 @@ from ..config.rules import (
     RuleConfig,
     effective_rule_limits,
     effective_rule_timeout,
+    rule_fingerprint,
     step_name,
 )
 from ..store.confirmations import APPROVED, DENIED, Confirmation, ConfirmationRepo
@@ -47,7 +47,7 @@ def _duration_label(seconds: float) -> str:
 
 def _rule_fingerprint(rule: RuleConfig) -> str:
     """The definition the user saw in the confirmation message; a reload that changes it invalidates the button."""
-    return hashlib.sha256(rule.model_dump_json().encode("utf-8")).hexdigest()
+    return rule_fingerprint(rule)
 
 
 class RuleEngine:
@@ -152,7 +152,7 @@ class RuleEngine:
             run_id = self._runs.create(
                 def_type=RULE_DEF_TYPE, def_id=rule.id, trigger_type="event",
                 trigger_event_id=event.id, dedup_key=dedup_key, status="queued",
-                params={"event": event.payload}, created_at=now)
+                params={"event": event.payload, "rule_hash": rule_fingerprint(rule)}, created_at=now)
             if run_id is None:
                 self._audit_rule(rule, "rule.dedup_skipped", "dedup_skipped",
                                  detail=f"event {event.id} already handled")
@@ -275,7 +275,8 @@ class RuleEngine:
                 def_type=RULE_DEF_TYPE, def_id=rule.id, trigger_type="event",
                 trigger_event_id=event_id if isinstance(event_id, int) else None,
                 dedup_key=dedup_key, status="queued",
-                params={"event": event, "confirmation_id": confirmation_id}, created_at=now)
+                params={"event": event, "confirmation_id": confirmation_id,
+                        "rule_hash": rule_fingerprint(rule)}, created_at=now)
             self._audit_confirm(confirmation, "rule.confirm_approved", "ok", f"confirmation {confirmation_id}",
                                 actor="user", actor_id=str(user_id), run_id=run_id)
             return f"▶️ Запускаю правило «{rule.id}»…", True

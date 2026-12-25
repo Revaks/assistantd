@@ -342,6 +342,20 @@ def test_template_dict_event_fields_render_as_deterministic_json():
     assert joined == 'succeeded {"path":"/"}'
 
 
+def test_rule_fingerprint_ignores_enabled_but_tracks_behavior():
+    from assistantd.config.rules import RulesDocument, rule_fingerprint
+    base = {"id": "one", "when": {"event": "monitor.state_changed"},
+            "steps": [{"tool": "notify", "args": {"text": "x"}}]}
+    plain = RulesDocument.model_validate({"rules": [base]}).rules[0]
+    disabled = RulesDocument.model_validate({"rules": [{**base, "enabled": False}]}).rules[0]
+    assert rule_fingerprint(plain) == rule_fingerprint(disabled)
+    changed_step = RulesDocument.model_validate({"rules": [{**base, "steps": [
+        {"tool": "notify", "args": {"text": "y"}}]}]}).rules[0]
+    assert rule_fingerprint(plain) != rule_fingerprint(changed_step)
+    changed_mode = RulesDocument.model_validate({"rules": [{**base, "mode": "dry_run"}]}).rules[0]
+    assert rule_fingerprint(plain) != rule_fingerprint(changed_mode)
+
+
 def test_template_missing_value_is_a_runtime_error():
     with pytest.raises(TemplateError, match="missing template value"):
         render_template("{event.value}", event={}, definition={"id": "x", "type": "rule"}, steps={})

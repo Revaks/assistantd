@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import time
+from datetime import timedelta
 
 from assistantd import daemon as daemon_module
 from assistantd.channels.telegram_commands import TelegramCommandHandler
@@ -12,6 +13,10 @@ from assistantd.cli import ControlClient, main
 from assistantd.daemon import Daemon
 from assistantd.manual_run import ManualOutcome
 from assistantd.paths import default_paths
+from assistantd.store.confirmations import APPROVED, ConfirmationRepo
+from assistantd.store.db import Database
+from assistantd.store.runs import RunRepo
+from assistantd.timeutil import format_utc, utc_now
 
 
 class FakeTransport:
@@ -447,6 +452,67 @@ async def test_restart_interrupts_approved_rule_confirmation(tmp_path, monkeypat
             what="the interrupted confirmation chat notice")
     finally:
         await stopped(d2)
+
+
+async def test_restart_interrupts_queued_confirmed_rule_run(tmp_path, monkeypatch):
+    FakeTelegram.made = []
+    monkeypatch.setattr(daemon_module, "TelegramChannel", FakeTelegram)
+    p = paths(tmp_path)
+    write_config(
+        p,
+        policy_yaml=("desktop:\n  enabled: false\ntelegram:\n  allowed_user_ids: [1]\n"
+                     "scripts:\n  cleanup:\n    path: scripts/cleanup.sh\n    timeout: 30s\n"),
+        rules_yaml=RULES.replace("  - id: disk-cleanup\n    when:", "  - id: disk-cleanup\n    mode: confirm\n    when:"),
+    )
+    write_script(p)
+    write_secret(p, "telegram_token", "bot-token-one")
+    p.data_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(p.data_dir, 0o700)
+    now = utc_now()
+    event_payload = {"monitor_id": "backup", "previous_state": "ok", "state": "crit", "value": 7200.0,
+                     "summary": "disk full", "details": {"path": "/tmp/backup"}, "ts": format_utc(now)}
+    db = Database(p.db_path)
+    db.open()
+    runs, confirmations = RunRepo(db), ConfirmationRepo(db)
+    with db.transaction():
+        run_id = runs.create(
+            def_type="rule", def_id="disk-cleanup", trigger_type="event", trigger_event_id=1,
+            dedup_key="rule:disk-cleanup:1", status="queued",
+            params={"event": event_payload, "confirmation_id": 1, "rule_hash": "pinned"},
+            created_at=now)
+        confirmation_id = confirmations.create(
+            kind="rule", def_type="rule", def_id="disk-cleanup",
+            payload={"rule_id": "disk-cleanup", "event_id": 1, "event": event_payload,
+                     "dedup_key": "rule:disk-cleanup:1", "rule_hash": "pinned"},
+            channel="telegram", user_id=0, created_at=now, expires_at=now + timedelta(minutes=10))
+        assert confirmation_id == 1 and confirmations.claim(confirmation_id, APPROVED, now=now) is True
+    db.close()
+
+    fake = FakeExecute()
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None, rule_execute=fake)
+    await d.start()
+    try:
+        await until(lambda: db_rows(
+            p, "SELECT status FROM runs WHERE id = ?", (run_id,))[0]["status"] == "interrupted",
+            what="the queued run interrupted")
+        await until(lambda: db_rows(
+            p, "SELECT status FROM pending_confirmations WHERE id = 1")[0]["status"] == "expired",
+            what="the queued confirmation interrupted")
+        confirmation = db_rows(
+            p, "SELECT status, resolved_at FROM pending_confirmations WHERE id = 1")[0]
+        assert confirmation["status"] == "expired" and confirmation["resolved_at"] is not None
+        audits = db_rows(
+            p, "SELECT result, detail, run_id FROM audit_log "
+               "WHERE action = 'rule.confirm_expired' ORDER BY id")
+        assert audits and (audits[-1]["result"], audits[-1]["detail"], audits[-1]["run_id"]) == (
+            "expired", "interrupted", run_id)
+        assert fake.calls == []
+        await until(lambda: FakeTelegram.made and any(
+            "исполнение прервано рестартом" in item.get("text", "")
+            for item in FakeTelegram.made[0].sent),
+            what="the interrupted confirmation chat notice")
+    finally:
+        await stopped(d)
 
 
 async def test_shutdown_cancels_running_rule_step_and_restart_marks_interrupted(tmp_path, monkeypatch):

@@ -75,6 +75,24 @@ def test_claim_next_is_fifo_and_finish_is_conditional(tmp_path):
     assert runs.active_for("rule", "b").id == second
 
 
+def test_finish_can_clear_started_at_for_dry_run_conversion(tmp_path):
+    db = opened(tmp_path)
+    runs = RunRepo(db)
+    with db.transaction():
+        regular = runs.create(def_type="rule", def_id="a", trigger_type="event", created_at=T0)
+        converted = runs.create(def_type="rule", def_id="b", trigger_type="event", created_at=T0)
+        runs.claim_next(T0 + timedelta(seconds=1))
+        runs.claim_next(T0 + timedelta(seconds=1))
+    with db.transaction():
+        assert runs.finish(regular, "succeeded", now=T0 + timedelta(seconds=2)) is True
+        assert runs.finish(converted, "dry_run", now=T0 + timedelta(seconds=2), clear_started=True) is True
+    kept = runs.get(regular)
+    cleared = runs.get(converted)
+    assert kept.started_at == T0 + timedelta(seconds=1)
+    assert cleared.status == "dry_run" and cleared.started_at is None
+    assert cleared.finished_at == T0 + timedelta(seconds=2)
+
+
 def test_count_started_since_ignores_unstarted_dry_and_cancelled(tmp_path):
     db = opened(tmp_path)
     runs = RunRepo(db)

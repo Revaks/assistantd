@@ -132,7 +132,8 @@ def test_matching_auto_rule_creates_one_queued_run_and_dedups(tmp_path):
     assert (run.def_type, run.def_id, run.trigger_type, run.trigger_event_id, run.status) == (
         "rule", "disk-cleanup", "event", 7, "queued")
     assert run.dedup_key == "rule:disk-cleanup:7"
-    assert run.params == {"event": EVENT} and run.started_at is None
+    assert run.params == {"event": EVENT, "rule_hash": _rule_fingerprint(s.snapshot.rules[2])}
+    assert run.started_at is None
     assert s.wakes["run"] == 1
     assert actions(s) == [
         ("rule.queued", "rule", "disk-cleanup", "disk-cleanup", "ok", f"run {run.id}", run.id)]
@@ -322,7 +323,9 @@ def test_confirm_mode_request_and_approve_creates_run_once(tmp_path):
     runs = s.runs.list()
     assert len(runs) == 1 and runs[0].status == "queued" and runs[0].dedup_key == "rule:disk-cleanup:3"
     assert runs[0].trigger_event_id == 3
-    assert runs[0].params == {"event": EVENT, "confirmation_id": row.id}
+    assert runs[0].params == {
+        "event": EVENT, "confirmation_id": row.id,
+        "rule_hash": _rule_fingerprint(s.snapshot.rules[0])}
     assert actions(s)[-1][:5] == ("rule.confirm_approved", "user", "7", "disk-cleanup", "ok")
     # repeated clicks never create a second run
     reply2, wake2 = s.engine.confirm_decision(row.id, "approve", user_id=7, now=T0 + timedelta(minutes=2))

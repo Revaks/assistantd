@@ -747,7 +747,7 @@ async def test_queued_run_revalidates_current_policy_and_rule_before_execution(t
     s.holder["snapshot"] = dataclasses.replace(snapshot, policy=dry_policy)
     await s.executor.run_next()
     run = s.runs.list()[0]
-    assert run.status == "dry_run" and run.error is None
+    assert run.status == "dry_run" and run.error is None and run.started_at is None
     steps = s.runs.steps(run.id)
     assert [step.status for step in steps] == ["dry_run", "dry_run"]
     assert steps[0].args["text"] == "v=96.0" and steps[1].args["name"] == "cleanup"
@@ -755,15 +755,19 @@ async def test_queued_run_revalidates_current_policy_and_rule_before_execution(t
     assert audit_rows(s)[-1][:5] == ("rule.dry_run", "rule", "disk-cleanup", "disk-cleanup", "dry_run")
     assert s.definitions.get("rule", "disk-cleanup") is None
 
-    # reloading the rule itself to mode: dry_run has the same no-side-effects effect
-    s_mode = build(tmp_path / "mode", yaml)
-    s_mode.engine.handle_event(event(1))
+    # a queued run whose pinned rule is in mode: dry_run is converted without side effects
+    from assistantd.config.rules import rule_fingerprint
+    s_mode = build(tmp_path / "mode", yaml.replace("    when:", "    mode: dry_run\n    when:"))
     mode_snapshot = s_mode.holder["snapshot"]
-    dry_rule = mode_snapshot.rules[0].model_copy(update={"mode": "dry_run"})
-    s_mode.holder["snapshot"] = dataclasses.replace(mode_snapshot, rules=(dry_rule,))
+    dry_rule = mode_snapshot.rules[0]
+    with s_mode.db.transaction():
+        mode_run_id = s_mode.runs.create(
+            def_type="rule", def_id="disk-cleanup", trigger_type="event", created_at=T0,
+            status="queued", params={"event": EVENT, "rule_hash": rule_fingerprint(dry_rule)})
     await s_mode.executor.run_next()
-    run_mode = s_mode.runs.list()[0]
-    assert run_mode.status == "dry_run" and s_mode.execute.calls == [] and outbox_rows(s_mode) == []
+    run_mode = s_mode.runs.get(mode_run_id)
+    assert run_mode.status == "dry_run" and run_mode.started_at is None
+    assert s_mode.execute.calls == [] and outbox_rows(s_mode) == []
 
     # a rule disabled in configuration while queued is not executed
     s_off = build(tmp_path / "off", yaml)
@@ -827,7 +831,7 @@ async def test_confirmed_run_finishes_confirmation_only_when_execution_completes
     s2.holder["snapshot"] = dataclasses.replace(snapshot, policy=dry_policy)
     await s2.executor.run_next()
     run2 = s2.runs.find_by_dedup_key("rule:disk-cleanup:1")
-    assert run2.status == "dry_run" and s2.execute.calls == []
+    assert run2.status == "dry_run" and run2.started_at is None and s2.execute.calls == []
     assert not any("v=96.0" in item[1].get("text", "") for item in outbox_rows(s2))
     row2 = s2.confirmations.get(1)
     assert row2.status == "approved" and row2.resolved_at == T0
@@ -882,3 +886,87 @@ async def test_worker_crash_fails_run_and_keeps_worker_alive(tmp_path):
     finally:
         s.runs.finish_step = original_finish_step
         await s.executor.stop()
+
+
+async def test_crash_recording_failure_still_fails_run(tmp_path):
+    yaml = """rules:
+  - id: worker-rule
+    when: {event: monitor.state_changed, match: {monitor_id: disk-root}}
+    steps:
+      - name: cleanup
+        tool: run_script
+        args: {name: cleanup}
+"""
+    s = build(tmp_path, yaml)
+    original_finish_step = s.runs.finish_step
+    fail = {"armed": True}
+
+    def crash(*args, **kwargs):
+        if fail["armed"]:
+            raise RuntimeError("boom")
+        return original_finish_step(*args, **kwargs)
+
+    def broken_handler(run, exc):
+        raise RuntimeError("cannot record")
+
+    s.runs.finish_step = crash
+    s.executor._handle_crashed_run = broken_handler
+    s.engine.handle_event(event(1))
+    s.executor.start()
+    try:
+        for _ in range(200):
+            rows = s.runs.list()
+            if rows and rows[0].status == "failed":
+                break
+            await asyncio.sleep(0.01)
+        run = s.runs.list()[0]
+        assert run.status == "failed" and run.error == "internal error: RuntimeError"
+        steps = s.runs.steps(run.id)
+        assert steps[0].status == "failed" and steps[0].finished_at is not None
+        assert any(row[0] == "rule.executor_error" and row[5] == "RuntimeError" for row in audit_rows(s))
+        assert all(not task.done() for task in s.executor.running_tasks())
+    finally:
+        s.runs.finish_step = original_finish_step
+        await s.executor.stop()
+
+
+async def test_queued_runs_cancel_when_rule_definition_changed_before_execution(tmp_path):
+    yaml = """rules:
+  - id: disk-cleanup
+    when: {event: monitor.state_changed, match: {monitor_id: disk-root}}
+    steps:
+      - name: notify-start
+        tool: notify
+        args: {text: old}
+"""
+    s = build(tmp_path / "auto", yaml)
+    s.engine.handle_event(event(1))
+    queued = s.runs.list()[0]
+    assert queued.status == "queued" and isinstance(queued.params.get("rule_hash"), str)
+    (s.config_dir / "rules.yaml").write_text(yaml.replace("text: old", "text: new-after-reload"))
+    s.holder["snapshot"] = s.loader.reload()
+    await s.executor.run_next()
+    run = s.runs.get(queued.id)
+    assert run.status == "cancelled" and run.error == "rule changed"
+    assert s.runs.steps(run.id) == [] and s.execute.calls == [] and outbox_rows(s) == []
+    assert audit_rows(s)[-1][:6] == (
+        "rule.rule_changed", "rule", "disk-cleanup", "disk-cleanup", "cancelled", "rule_changed")
+    assert s.definitions.get("rule", "disk-cleanup") is None
+
+    confirm_yaml = yaml.replace("    when:", "    mode: confirm\n    when:")
+    s2 = build(tmp_path / "confirm", confirm_yaml)
+    s2.engine.handle_event(event(1))
+    assert s2.engine.confirm_decision(1, "approve", user_id=7, now=T0 + timedelta(seconds=1))[1] is True
+    queued2 = s2.runs.find_by_dedup_key("rule:disk-cleanup:1")
+    assert queued2.params["confirmation_id"] == 1 and queued2.params["rule_hash"]
+    (s2.config_dir / "rules.yaml").write_text(confirm_yaml.replace("text: old", "text: new-after-approval"))
+    s2.holder["snapshot"] = s2.loader.reload()
+    await s2.executor.run_next()
+    final = s2.runs.find_by_dedup_key("rule:disk-cleanup:1")
+    assert final.status == "cancelled" and final.error == "rule changed"
+    assert s2.runs.steps(final.id) == [] and s2.execute.calls == []
+    confirmation = s2.confirmations.get(1)
+    assert confirmation.status == "approved" and confirmation.resolved_at == T0
+    assert not any("new-after-approval" in item[1].get("text", "") for item in outbox_rows(s2))
+    assert audit_rows(s2)[-1][:6] == (
+        "rule.rule_changed", "rule", "disk-cleanup", "disk-cleanup", "cancelled", "rule_changed")
