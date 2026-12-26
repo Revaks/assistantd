@@ -16,3 +16,7 @@ class MetaRepo:
             "INSERT INTO meta (key, value) VALUES (?, ?) "
             "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             (key, value))
+
+    def delete(self, key: str) -> bool:
+        cursor = self._db.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+        return cursor.rowcount == 1

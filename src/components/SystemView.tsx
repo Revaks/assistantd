@@ -262,8 +262,9 @@ export function SystemView() {
               Сокет: <Mono>{status?.socket.path ?? "—"}</Mono> ({status?.socket.reachable ? "доступен" : "недоступен"}).
             </p>
             <p className="text-mist-500">
-              Это fallback: основной транспорт — HTTP JSON-RPC (ASSISTANTD_RPC_URL). Проксируются reminders.*,
-              system.status, doctor и config.reload; остальные методы стенда отвечают -32601.
+              Это fallback: основной транспорт — HTTP JSON-RPC (ASSISTANTD_RPC_URL). Через тот же JSON-RPC
+              доступны reminders.*, monitors.*, rules.*, runs.*, jobs.*, outbox.*, audit.*, config.* и
+              служебные system.*/llm.* методы демона; стендовые events.list/system.probe/system.shutdown — нет.
             </p>
           </div>
         </Card>

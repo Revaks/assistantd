@@ -71,6 +71,35 @@ class DefinitionStateRepo:
             (def_type, def_id, int(disabled), reason, failures, format_utc(now)))
         return newly_disabled
 
+    def record_outcome(self, def_type: str, def_id: str, *, now: datetime, succeeded: bool) -> None:
+        """Record a finished run without any breaker (jobs have none, spec §5.5)."""
+        current = self.get(def_type, def_id)
+        failures = 0 if succeeded else (current.consecutive_failures if current is not None else 0) + 1
+        disabled = current.disabled if current is not None else False
+        reason = current.disabled_reason if current is not None else None
+        self._db.conn.execute(
+            "INSERT INTO definition_state (def_type, def_id, disabled, disabled_reason, "
+            "consecutive_failures, last_run_at) VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (def_type, def_id) DO UPDATE SET "
+            "consecutive_failures = excluded.consecutive_failures, last_run_at = excluded.last_run_at",
+            (def_type, def_id, int(disabled), reason, failures, format_utc(now)))
+
+    def set_anchor(self, def_type: str, def_id: str, *, when: datetime) -> None:
+        """Store the interval anchor of a job schedule (spec §5.5) in definition_state."""
+        self._db.conn.execute(
+            "INSERT INTO definition_state (def_type, def_id, disabled, disabled_reason, "
+            "consecutive_failures, anchor_at) VALUES (?, ?, 0, NULL, 0, ?) "
+            "ON CONFLICT (def_type, def_id) DO UPDATE SET anchor_at = excluded.anchor_at",
+            (def_type, def_id, format_utc(when)))
+
+    def ensure_anchor(self, def_type: str, def_id: str, *, when: datetime) -> datetime:
+        """The stored anchor, or `when` stored now; an existing anchor survives reloads."""
+        current = self.get(def_type, def_id)
+        if current is not None and current.anchor_at is not None:
+            return current.anchor_at
+        self.set_anchor(def_type, def_id, when=when)
+        return when
+
     def reset(self, def_type: str, def_id: str) -> None:
         """The explicit enable command: re-enable and clear the failure streak."""
         self._db.conn.execute(

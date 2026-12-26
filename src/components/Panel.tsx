@@ -143,11 +143,11 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
         authed
           ? rpcCall<Reminder[]>("reminders.list", { status: "all", limit: 60 }, token).catch(() => null)
           : Promise.resolve(null),
-        // outbox.list/audit.list Python-демон не отдаёт — не шлём заведомо -32601 каждые 5 с
-        authed && !daemon
+        // outbox.list/audit.list Python-демон отдаёт по JSON-RPC (этап 4+); в locked-режиме шлёт только authed-гейт
+        authed
           ? rpcCall<OutboxRow[]>("outbox.list", { status: "all", limit: 60 }, token).catch(() => null)
           : Promise.resolve(null),
-        authed && !daemon
+        authed
           ? rpcCall<AuditRow[]>("audit.list", { limit: 80 }, token).catch(() => null)
           : Promise.resolve(null),
       ]);
@@ -392,18 +392,8 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
 
             <div className="min-w-0 space-y-4">
               {tab === "reminders" && <RemindersView />}
-              {tab === "outbox" &&
-                (status?.mode === "daemon" ? (
-                  <DaemonSectionNotice title="Исходящие" methods="outbox.list, outbox.retry" />
-                ) : (
-                  <OutboxView />
-                ))}
-              {tab === "audit" &&
-                (status?.mode === "daemon" ? (
-                  <DaemonSectionNotice title="Журнал" methods="audit.list" />
-                ) : (
-                  <AuditView />
-                ))}
+              {tab === "outbox" && <OutboxView />}
+              {tab === "audit" && <AuditView />}
               {tab === "system" && <SystemView />}
               {tab === "config" && <ConfigView />}
             </div>
@@ -412,18 +402,6 @@ export function Panel({ bootstrap }: { bootstrap: Bootstrap }) {
         <Toasts />
       </div>
     </PanelContext.Provider>
-  );
-}
-
-function DaemonSectionNotice({ title, methods }: { title: string; methods: string }) {
-  return (
-    <div className="rounded-lg border border-dashed border-ink-600 px-4 py-10 text-center">
-      <p className="text-sm text-mist-300">Раздел «{title}» в режиме демона недоступен</p>
-      <p className="mt-1 text-xs text-mist-500">
-        Python-демон пока не отдаёт {methods}; доступны reminders.*, system.status, doctor, config.reload — см.
-        docs/STAGE1-WEB-STATUS.md.
-      </p>
-    </div>
   );
 }
 

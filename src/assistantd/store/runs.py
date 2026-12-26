@@ -195,10 +195,21 @@ class RunRepo:
             (def_type, def_id, format_utc(since))).fetchone()
         return int(row[0])
 
-    def claim_next(self, now: datetime) -> Run | None:
-        """Take the oldest queued run (FIFO) and mark it running."""
-        row = self._db.conn.execute(
-            "SELECT * FROM runs WHERE status = 'queued' ORDER BY created_at, rowid LIMIT 1").fetchone()
+    def claim_next(self, now: datetime, *, exclude_defs: object = ()) -> Run | None:
+        """Take the oldest queued run (FIFO) and mark it running.
+
+        `exclude_defs` holds "def_type:def_id" keys already executing (the executor passes the
+        jobs currently running): those queued runs wait for a later claim instead of running
+        in parallel with themselves.
+        """
+        excluded = sorted(str(key) for key in exclude_defs)  # type: ignore[arg-type]
+        sql = "SELECT * FROM runs WHERE status = 'queued'"
+        params: list[Any] = []
+        if excluded:
+            sql += " AND (def_type || ':' || def_id) NOT IN (%s)" % ", ".join("?" for _ in excluded)
+            params.extend(excluded)
+        sql += " ORDER BY created_at, rowid LIMIT 1"
+        row = self._db.conn.execute(sql, params).fetchone()
         if row is None:
             return None
         cursor = self._db.conn.execute(

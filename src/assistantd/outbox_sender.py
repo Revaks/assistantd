@@ -50,6 +50,7 @@ class OutboxSender(DueHandler):
         audit: AuditLogger | None = None,
         max_attempts: int = 10,
         send_timeout: float = 30.0,
+        fault_checker: Callable[[str], bool] | None = None,
     ) -> None:
         self._db = db
         self._repo = repo
@@ -58,6 +59,7 @@ class OutboxSender(DueHandler):
         self._audit = audit
         self._max_attempts = max_attempts
         self._send_timeout = send_timeout
+        self._fault_checker = fault_checker        # panel scenario: pretend a channel is failing
         self._loop: Scheduler | None = None
         self._stopped = False
 
@@ -103,6 +105,8 @@ class OutboxSender(DueHandler):
             return
         attempt = "outbox message %s (%s) was not delivered, attempt %s of %s: %s"
         try:
+            if self._fault_checker is not None and self._fault_checker(message.channel):
+                raise DeliveryError("fault injection (system.fault)")
             # No transport may hold the loop, and with it the scheduler, for longer than this.
             await asyncio.wait_for(transport.send(message.payload), timeout=self._send_timeout)
         except DeliveryError as exc:
