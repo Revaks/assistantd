@@ -42,7 +42,7 @@ npm test        # Vitest: 22 selftest-кейса, HTTP API /api/rpc, policy, р�
 
 `ASSISTANTD_RPC_URL` — адрес HTTP-сервера Python-демона (`network.http` в его `policy.yaml`: `enabled: true`, `bind: 127.0.0.1`, порт, `allowed_cidrs: ["127.0.0.1/32"]`, `token_file: secrets/api_token`). Панель добавляет к базовому URL путь `/rpc` (`POST /rpc`, заголовок `Authorization: Bearer <ASSISTANTD_RPC_TOKEN>`); полный URL с `/rpc` тоже принимается. Токен читается из `token_file` демона и задаётся на сервере панели — в браузер он не попадает.
 
-В режиме демона панель проксирует в Python-демон методы `reminders.add|list|done|snooze|cancel`, `system.status`, `doctor`, `config.reload`. Параметры и ответы адаптируются: `reminders.list` принимает `status` (кроме `all`), `limit` и `search` применяются на стороне панели; `after` → `in` (и для `reminders.snooze` тоже); `id`/`minutes` приводятся к целым, как во встроенном ядре; `at` в прошлом отклоняется (паритет с ядром; часы панели и демона предполагаются синхронными — одна машина); ответы `reminders.add`/`reminders.list` переводятся в `dueAt`/`createdBy`/`snoozeCount` (`done`/`snooze`/`cancel` возвращают `{ok: true}` как есть), `doctor` `{checks: [...]}` → массив, `system.status` → снимок панели, `config.reload` → `{reloaded, config_hash, hash}`. Ошибки Python `-32002`/`-32003` (invalid state / config) сохраняют код и получают в панели подписи `INVALID_STATE`/`CONFIG_ERROR`. Методы `monitors.list|get`, `rules.list|enable|disable`, `runs.list|get`, `audit.tail` доступны в API демона, но веб-панель их пока не использует. Остальные методы стенда (`outbox.list`, `outbox.retry`, `audit.list`, `config.get/apply`, `system.methods/paths/probe/fault/simulate/alert/shutdown/api_token`, `housekeeping.run`, `events.list`) Python-демон пока не предоставляет — панель отвечает `-32601` с явным текстом. `system.selftest` выполняется локально (проверка TS-ядра панели). SSE-событий от Python-демона нет, поэтому в режиме демона панель опрашивает статус и списки каждые 5 с.
+В режиме демона панель проксирует в Python-демон методы `reminders.*`, `monitors.list|get`, `rules.list|enable|disable`, `runs.list|get`, `jobs.list|get|run`, `outbox.list|retry`, `audit.list|tail`, `config.get|apply|reload`, `housekeeping.run`, `system.status|fault|simulate|alert|methods|paths|api_token`, `llm.status|ask|propose_config`, `doctor` (allowlist — `DAEMON_METHODS` в `src/core/daemon.ts`). Параметры и ответы адаптируются: `reminders.list` принимает `status` (кроме `all`), `limit` и `search` применяются на стороне панели; `after` → `in` (и для `reminders.snooze` тоже); `id`/`minutes` приводятся к целым, как во встроенном ядре; `at` в прошлом отклоняется (паритет с ядром; часы панели и демона предполагаются синхронными — одна машина); ответы `reminders.add`/`reminders.list` переводятся в `dueAt`/`createdBy`/`snoozeCount` (`done`/`snooze`/`cancel` возвращают `{ok: true}` как есть), `outbox.*`/`audit.*` — в camelCase-строки панели, `doctor` `{checks: [...]}` → массив, `system.status` → снимок панели (включая `outbox_dead`/`outbox_sent` и `faults`), `config.reload/apply` → `{reloaded, config_hash, hash}`. Ошибки Python `-32002`/`-32003` (invalid state / config) сохраняют код и получают в панели подписи `INVALID_STATE`/`CONFIG_ERROR`. Не проксируются только стендовые `events.list`, `system.probe`, `system.shutdown` — панель отвечает `-32601` с явным текстом. `system.selftest` выполняется локально (проверка TS-ядра панели). SSE-событий от Python-демона нет, поэтому в режиме демона панель опрашивает статус и списки каждые 5 с.
 
 В режиме демона проверка `ASSISTANTD_WEB_TOKEN` fail-closed: если переменная не задана или короче 32 символов, POST-вызовы панели (`/api/control`) отклоняются, а `GET /api/control` и SSR-загрузка страницы отдают только транспортные метаданные (`mode`, транспорт, URL/сокет) без данных демона — состояние, счётчики и config hash приходят лишь после ввода токена (панель передаёт его заголовком `x-assistantd-token`). Встроенное хранилище в этом режиме (память процесса) держит только policy и аудит HTTP-панели; список напоминаний в SSR-загрузке пуст — клиент получает его после ввода токена веб-панели.
 
@@ -260,9 +260,56 @@ Breaker: при `failed` `consecutive_failures += 1`, при `succeeded` — с�
 - Telegram: `/rules` (`/rules enable|disable <id>`), `/runs [n]` (n от 1 до 30, по умолчанию 10).
 - Статусы run: `queued`, `running`, `succeeded`, `failed`, `interrupted`, `dry_run`, `cancelled`; шагов: `succeeded`, `failed`, `skipped`, `dry_run`. Аудит: `rule.queued`, `rule.dry_run`, `rule.confirm_requested|approved|denied|expired|unavailable`, `rule.rate_limited`, `rule.breaker_open|opened`, `rule.disabled_skip`, `rule.rule_changed`, `rule.executor_error`, `rule.already_running`, `rule.dedup_skipped`, `rule.notify|run_script|systemctl`, `rule.enable|disable`.
 
+## Jobs и цепочки по расписанию (jobs.yaml)
+
+Рядом с `policy.yaml` может лежать `jobs.yaml` (отсутствует — заданий нет). Пример:
+
+```yaml
+jobs:
+  - id: nightly-backup
+    schedule: "0 3 * * *"            # cron, 5 полей, в таймзоне job
+    timezone: Europe/Moscow          # system | IANA-имя
+    misfire: run_once                # skip | run_once | catch_up_all
+    timeout: 30m                     # необязательно: по умолчанию defaults.chain_timeout
+    notify_on_failure: true
+    enabled: true
+    steps:
+      - name: backup
+        tool: run_script
+        args: {name: backup_home, timeout: 30m}
+      - name: notify-done
+        tool: notify
+        args: {text: "Бэкап завершён, код {steps.backup.exit_code}"}
+```
+
+- Шаги и инструменты — те же, что у правил; контекст шаблонов: `{event.job_id}`, `{event.trigger}` (`schedule|manual`), `{event.scheduled_for}`, `{steps.*}`, `{definition.*}`.
+- Расписания: cron-строка из 5 полей (`croniter`, таймзона job); `{every: <длительность>}` — якорь в `definition_state.anchor_at` (на reload сохраняется, если расписание не изменилось, иначе сбрасывается); `{at: <ISO 8601>}` — одно срабатывание (без offset — в таймзоне job), после него `next = none` (job остаётся доступен для ручного запуска). Следующее срабатывание хранится в таблице `meta` и переживает рестарт.
+- **Misfire**: если срабатывание опоздало больше чем на `defaults.job_misfire_grace` (2m; демон не работал или loop спал), применяется политика job: `skip` — пропустить; `run_once` — один догоняющий запуск с `scheduled_for` последнего пропущенного; `catch_up_all` — пропущенные по порядку, не более `defaults.job_max_catch_up` (10), остальные пропускаются с аудитом. В пределах grace опоздание — обычное срабатывание.
+- Перекрытие: пока предыдущий запуск того же job активен (`queued|running`), новое срабатывание и ручной запуск пропускаются/отклоняются с аудитом `job.overlap_skipped`; один job никогда не выполняется параллельно сам себе. Авторетраев нет. Каждый неуспешный run при `notify_on_failure: true` порождает одно warning-уведомление с id run и ошибкой. Breaker и rule-лимиты к jobs не применяются.
+- Запуск и просмотр: `assistant jobs` / `assistant jobs run <id>`, API `jobs.list`, `jobs.get {id}`, `jobs.run {id}` (ручной run — `trigger_type = manual`, `scheduled_for = now`, без misfire-логики), Telegram `/run <id>` — сначала ищется скрипт в `policy.scripts`, затем job (аргументы для job не принимаются); для Telegram действует `telegram.manual.confirm` и аудит `manual.run_job`, сводка статуса run приходит в чат.
+
+## LLM (Этап 5)
+
+Включён только при `policy.llm.enabled: true` (по умолчанию выключен — демон работает без него полностью):
+
+```yaml
+llm:
+  enabled: true
+  base_url: "http://127.0.0.1:11434"   # локальная Ollama
+  model: "qwen2.5:7b-instruct"
+  timeout: 30s
+  max_tool_calls_per_request: 8
+  confirm_mutating: true
+```
+
+- Клиент — HTTP к Ollama (`POST /api/chat` с `tools`); модель вызывается из Telegram (свободный текст, не слэш-команды) и CLI `assistant ask <текст…>`. История диалога — в памяти процесса, в БД не пишется.
+- Инструменты — только типизированные (чтение состояния, напоминания, запуск job, предложение изменений конфигурации), те же схемы, что у control API и шагов правил. Каждый вызов проходит валидацию, policy и аудит с `actor = llm`. Shell, `/run`/`/sh` и прямые правки файлов LLM недоступны в принципе.
+- При `confirm_mutating: true` (и `defaults.llm_confirm_mutating: true`) изменяющие вызовы требуют подтверждения inline-кнопкой в Telegram (`llm:approve|deny:<id>`); без подтверждения они отклоняются. Предложение изменения `policy/monitors/rules/jobs` валидируется как целый документ, показывается пользователю как diff и применяется только после подтверждения: атомарная запись YAML (0600) + reload.
+- При недоступной Ollama свободный текст получает понятный отказ («Ollama недоступен…»); слэш-команды Telegram, CLI и вся автоматика продолжают работать. Статус модели: `llm.status` по API.
+
 ## Чего здесь сознательно нет
 
-* Дублирующее TS-ядро оставлено только для demo-режима (встроенное ядро) и локального `system.selftest`; в режиме демона состояние читается и меняется только через Python-демон. Полного паритета разделов «Исходящие», «Журнал» и редактора policy в daemon-режиме нет: для этого Python-демону нужны методы `outbox.list/retry`, `audit.list`, `config.get/apply`, `system.paths/probe/fault/simulate/alert/shutdown/api_token`, `housekeeping.run`, `events.list` и поля `created_at/notified_at/generation` в `reminders.*` (см. `docs/STAGE1-WEB-STATUS.md`).
+* Дублирующее TS-ядро оставлено только для demo-режима (встроенное ядро) и локального `system.selftest`; в режиме демона состояние читается и меняется только через Python-демон. В daemon-режиме панель использует полный набор методов демона (`outbox.*`, `audit.*`, `config.get|apply`, `system.*`, `llm.*` и др.); не проксируются только стендовые `events.list`, `system.probe`, `system.shutdown`, а в ответах `reminders.*` демона нет полей `created_at/notified_at/generation` (панель показывает пустые значения) — см. `docs/STAGE1-WEB-STATUS.md`.
 * Telegram — в веб-стенде только исходящая доставка `sendMessage` и проверка `getMe` в `doctor`; входящий polling, команды и callback-кнопки реализованы в Python-демоне (`src/assistantd/`).
 * `run_script` / `systemctl` / песочница остаются за рамками стенда: веб-стенд не выполняет shell; `sd_notify` и systemd watchdog есть в Python-демоне.
 * Браузерных тестов UI нет: ядро и HTTP-маршруты покрыты Vitest (`npm test`), а 22 selftest-кейса по-прежнему запускаются и в панели (раздел «Система»), и через RPC `system.selftest`.

@@ -6,9 +6,9 @@
 
 ## Что уже реализовано
 
-### Python-демон (`src/assistantd/`) — Этапы 1–3 (напоминания, мониторинг, правила)
+### Python-демон (`src/assistantd/`) — Этапы 1–5 (напоминания, мониторинг, правила, jobs, LLM)
 
-- **Конфигурация** `policy.yaml`, `monitors.yaml` и `rules.yaml` (`$XDG_CONFIG_HOME/assistantd/`): pydantic v2, `extra=forbid`, проверка перекрёстных ссылок и путей скриптов; `reload` по `SIGHUP` и `config.reload` с last-known-good и критическим алертом при ошибке.
+- **Конфигурация** `policy.yaml`, `monitors.yaml`, `rules.yaml` и `jobs.yaml` (`$XDG_CONFIG_HOME/assistantd/`): pydantic v2, `extra=forbid`, проверка перекрёстных ссылок и путей скриптов; `reload` по `SIGHUP` и `config.reload` с last-known-good и критическим алертом при ошибке. Редактор панели и LLM-предложения валидируют документ целиком (`config.apply` / подтверждённое предложение) и пишут файл атомарно (0600) с последующим reload.
 - **Хранилище**: SQLite (12 таблиц из §6.2, WAL, версионированные миграции, файл 0600, каталог 0700), ежедневная retention-очистка (`housekeeping`).
 - **Напоминания**: на интервал (`in: "30m"`) и абсолютное время (`at`), `snooze`/`done`/`cancel`, misfire-правило (просроченные при старте и после простоя), кнопки «Готово»/«Отложить» в Telegram.
 - **Outbox**: ретраи с backoff `5s · 2^n` до 1 часа, максимум 10 попыток, учёт `429 retry_after`, постоянные ошибки → `dead`; дедупликация по `dedup_key`; desktop-канал (`notify-send`, одна попытка) и Telegram.
@@ -16,11 +16,12 @@
 - **Ручное управление из Telegram (уровни 2–3)** — см. ниже.
 - **Мониторинг и алерты (Этап 2)** — см. ниже.
 - **Правила и автореакции (Этап 3)** — см. ниже.
+- **Jobs по расписанию (Этап 4)** и **LLM-интерфейс (Этап 5)** — см. ниже.
 - **JSON-RPC API**:
   - Unix-сокет `$XDG_RUNTIME_DIR/assistantd/control.sock` (0600, каталог 0700, проверка UID через `SO_PEERCRED`, JSON-RPC 2.0 построчно, пакеты);
   - HTTP `POST /rpc` (опционально, `network.http`): bearer-токен из `secrets/api_token` (0600, ≥ 32 байт), allowlist CIDR по реальному IP соединения, лимит неудачных попыток (`429`), тело до 1 МиБ (`413`), по умолчанию выключен;
-  - методы: `system.status`, `reminders.add|list|done|snooze|cancel`, `monitors.list|get`, `rules.list|enable|disable`, `runs.list|get`, `audit.tail`, `config.reload`, `doctor`.
-- **CLI `assistant`** (через Unix-сокет): `status`, `remind TEXT (--in DUR | --at TS)`, `reminders list|done|snooze|cancel`, `monitors`, `rules [list|enable|disable]`, `runs [ID] [--limit N]`, `audit [--limit N]`, `reload`, `doctor`; коды выхода 0 / 1 / 2.
+  - методы: `system.status`, `reminders.add|list|done|snooze|cancel`, `monitors.list|get`, `rules.list|enable|disable`, `runs.list|get`, `jobs.list|get|run`, `outbox.list|retry`, `audit.tail|list`, `config.get|apply|reload`, `housekeeping.run`, `system.fault|simulate|alert|methods|paths|api_token`, `llm.status|ask|propose_config`, `doctor`.
+- **CLI `assistant`** (через Unix-сокет): `status`, `remind TEXT (--in DUR | --at TS)`, `reminders list|done|snooze|cancel`, `monitors`, `rules [list|enable|disable]`, `jobs [list|run <id>]`, `ask <текст…>` (LLM), `runs [ID] [--limit N]`, `audit [--limit N]`, `reload`, `doctor`; коды выхода 0 / 1 / 2.
 - **Жизненный цикл**: `daemon.lock` (один экземпляр, отказ под root), стартовая сверка (§12.1: прерванные runs, просроченные напоминания, восстановление подтверждений и кандидатов дебаунса мониторов), `sd_notify` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`), корректная остановка, JSON-логи, `doctor` (8 базовых проверок + `journal`/`sensors`/`ping`/`tailscale`, если настроены соответствующие мониторы).
 - **Аудит**: все действия и отказы политики в `audit_log`, секреты редактируются (`***`); reload мониторов пишет `monitor.removed`/`monitor.reset`.
 
@@ -42,9 +43,22 @@
 - **Режимы**: `dry_run` (или `defaults.dry_run: true`) записывает run/шаги `dry_run` без внешних действий; `confirm` создаёт подтверждение и сообщение с кнопками «✅ Выполнить»/«❌ Отмена» (`confirm:<id>:approve|deny`), при отказе/истечении/выключенном Telegram — `cancelled` + аудит. Approve заново проверяет определение правила (смена шагов/mode после запроса инвалидирует кнопку — `denied`/`rule_changed`), breaker, лимит, активный run и `defaults.dry_run`; выполняется только закреплённое `rule_hash` определение; `resolved_at` у `approved` остаётся NULL до завершения run, а при рестарте незавершённые подтверждения становятся `expired` (`interrupted`) с аудитом и сообщением в чат.
 - **Управление и история**: API `rules.list|enable|disable`, `runs.list|get`, `audit.tail`; CLI `assistant rules [list|enable|disable <id>]`, `assistant runs [ID]`, `assistant audit`; Telegram `/rules [list|enable|disable <id>]`, `/runs [n]`. Подробности и примеры — в [RUNNING.md](RUNNING.md#правила-и-автореакции-rulesyaml).
 
+### Jobs и цепочки по расписанию (Этап 4)
+
+- **`jobs.yaml`** (рядом с `policy.yaml`): задания с теми же шагами, что у правил (`notify`/`run_script`/`systemctl`, шаблоны `{event.job_id|trigger|scheduled_for}`, `{definition.*}`, `{steps.*}`), своим `timeout` (по умолчанию `defaults.chain_timeout`) и `notify_on_failure`.
+- **Расписания**: cron из 5 полей в таймзоне job (`timezone: system | IANA`, вычисляется `croniter`), `{every: <длительность>}` с якорем в `definition_state.anchor_at` (сохраняется на reload при неизменном расписании) и одноразовый `{at: <ISO 8601>}` (без offset — в таймзоне job); следующее срабатывание переживает рестарт в таблице `meta`.
+- **Misfire**: позднее `defaults.job_misfire_grace` (2m) срабатывание — пропуск по политике job: `skip`, `run_once` (один догоняющий запуск на последнее пропущенное), `catch_up_all` (по порядку, не более `defaults.job_max_catch_up` = 10, остальное — с аудитом). Перекрывающийся запуск пропускается с аудитом `job.overlap_skipped`; авторетраев нет; падение при `notify_on_failure: true` шлёт одно warning-уведомление с id run и ошибкой. Breaker и rule-лимиты к jobs не применяются; один job никогда не выполняется параллельно сам себе.
+- **Запуск**: планировщик демона (наряду с напоминаниями и мониторами), `assistant jobs [list|run <id>]`, API `jobs.list|get|run`, Telegram `/run <job>` (скрипты имеют приоритет; аргументы для job — ошибка; подтверждение по `telegram.manual.confirm`, сводка run приходит в чат). Подробности и пример — в [RUNNING.md](RUNNING.md#jobs-и-цепочки-по-расписанию-jobsyaml).
+
+### LLM-интерфейс и LLM-управленец (Этап 5)
+
+- **Модуль `llm/`** выключен по умолчанию (`policy.llm.enabled: false`): HTTP-клиент локального Ollama (`/api/chat` с `tools`, модель и таймаут из `policy.llm`), свободный текст в Telegram и `assistant ask <текст…>`. При недоступной Ollama свободный текст получает понятный отказ; слэш-команды и автоматика работают как раньше. История диалога — только в памяти процесса.
+- **Инструменты** — типизированные и те же, что у control API (чтение состояния/runs/напоминаний, создание и изменение напоминаний, запуск job, предложение изменений конфигурации); каждый вызов LLM проходит валидацию и аудит с `actor = llm`. Произвольный shell, `/run`/`/sh` и прямые правки файлов LLM недоступны; лимит вызовов — `llm.max_tool_calls_per_request` (8).
+- **Подтверждение**: при `llm.confirm_mutating: true` (и `defaults.llm_confirm_mutating: true`) изменяющие вызовы требуют inline-кнопки в Telegram и без неё отклоняются. Предложение изменения `policy/monitors/rules/jobs` валидируется целиком, показывается diff’ом и применяется только после подтверждения — атомарной записью YAML и reload. Статус — `llm.status` / `assistant ask`.
+
 ### Ручное управление из Telegram (уровни 2–3)
 
-- `/run <имя> [аргументы…]` — запуск allow-list скрипта из `policy.scripts` (если скрипта с таким именем нет, ищется job — путь для Этапа 4; аргументы разбираются `shlex`, без shell, ≤ 32 аргументов по 4096 символов).
+- `/run <имя> [аргументы…]` — запуск allow-list скрипта из `policy.scripts`; если скрипта с таким именем нет, ищется job из `jobs.yaml` (Этап 4, исполняется executor’ом, аргументы не принимаются); аргументы разбираются `shlex`, без shell, ≤ 32 аргументов по 4096 символов.
 - `/sh <команда>` — произвольная shell-команда; **выключена по умолчанию** (`telegram.manual.shell.enabled: false`), `timeout: 60s`, `max_output: 4096` байт на поток.
 - По умолчанию (`telegram.manual.confirm: true`) обе команды требуют подтверждения inline-кнопками «✅ Выполнить» / «❌ Отмена» (`manual:approve:<id>` / `manual:deny:<id>`, срок `defaults.confirmation_timeout` = 10m); кнопка принимается только тем же `user_id` в том же личном чате; повторный клик, параллельный `deny` и `approve` после истечения не дают второго запуска. `confirm: false` запускает сразу (с аудитом).
 - Исполнение — от пользователя, без sudo: `systemd-run --user --quiet --pipe --wait --collect --unit=assistantd-manual-<id>` с `NoNewPrivileges=yes`, `PrivateTmp=yes`, `RuntimeMaxSec=<N>s`; для `/run` — плюс песочница скрипта (`ProtectSystem=strict`, `ReadWritePaths`, `MemoryMax`, `CPUQuota`); для `/sh` — без `ProtectSystem=strict`, рабочий каталог — домашний. Аргументы/команда идут после `--`.
@@ -59,14 +73,14 @@
   - **демон по HTTP JSON-RPC** (рабочий): `ASSISTANTD_RPC_URL` + `ASSISTANTD_RPC_TOKEN` + `ASSISTANTD_WEB_TOKEN`;
   - **демон по Unix-сокету** (legacy fallback): `ASSISTANTD_SOCKET` + `ASSISTANTD_WEB_TOKEN`;
   - **встроенное TS-ядро** (demo): PostgreSQL при `DATABASE_URL`, иначе память процесса; полный набор контрактов Этапа 1, `system.selftest` 22/22.
-- В режиме демона панель работает через Python-демон (`reminders.*`, `system.status`, `doctor`, `config.reload`); разделы «Исходящие», «Журнал», редактор policy и сценарии в этом режиме недоступны — Python-демон пока не отдаёт соответствующие методы (список — в [docs/STAGE1-WEB-STATUS.md](docs/STAGE1-WEB-STATUS.md)).
-- Тесты: Vitest, 92 теста (`npm test`) без PostgreSQL и внешней сети; 22 selftest-кейса запускаются и в панели.
+- В режиме демона панель работает через Python-демон полным набором методов (`reminders.*`, `monitors.*`, `rules.*`, `runs.*`, `jobs.*`, `outbox.*`, `audit.*`, `config.get|apply|reload`, `system.*`, `llm.*`, `doctor`): разделы «Исходящие» и «Журнал», редактор policy (валидация + атомарная запись + reload), сценарии (`system.simulate`/`system.fault`) и `system.api_token` доступны и в daemon-режиме. Не проксируются только стендовые `events.list`, `system.probe`, `system.shutdown` (панель отвечает `-32601` с явным текстом); `system.selftest` выполняется локально.
+- Тесты: Vitest, 94 теста (`npm test`) без PostgreSQL и внешней сети; 22 selftest-кейса запускаются и в панели.
 
 ### Проверки
 
 ```sh
-.venv/bin/pytest -q          # Python: 1074 теста (живые тесты systemd-run пропускаются без systemd --user)
-npm test                     # веб-стенд: 92 теста (Vitest)
+.venv/bin/pytest -q          # Python: 1120 тестов (живые тесты systemd-run пропускаются без systemd --user)
+npm test                     # веб-стенд: 94 теста (Vitest)
 npm run typecheck
 npm run lint
 npm run build
@@ -74,9 +88,8 @@ npm run build
 
 ## Что пока не реализовано
 
-- **Этап 4** — jobs: `jobs.yaml`, cron/interval/at, misfire-политики, ручной запуск job (`/run <job>` зарезервирован, но jobs ещё не подключены; сейчас имя ищется только в `policy.scripts`).
-- **Этап 5** — LLM-интерфейс и LLM-управленец.
-- **Веб-панель в daemon-режиме**: «Исходящие», «Журнал», редактор policy, сценарии и `system.api_token` требуют методов Python-демона, которых ещё нет (панель отвечает `-32601` с явным текстом); браузерных тестов UI нет.
+- **Этап 6** — hardening по спецификации §14–15 (полный `assistant doctor` уже есть базово; нужны целевые нагрузочные/аварийные проверки и финальный чеклист на целевой системе).
+- Браузерных тестов UI нет: панель покрыта Vitest-тестами ядра, маршрутов и daemon-адаптации (`tests/web/`).
 - Для команд `/sh`/`/run` с `confirm: false` и аварийной остановки демона transient-юнит не восстанавливается на старте (его время ограничено `RuntimeMaxSec`); для подтверждённых команд юнит сохраняется в payload и останавливается при стартовой сверке.
 
 ## Быстрый старт: Python-демон

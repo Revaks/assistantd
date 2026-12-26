@@ -29,9 +29,12 @@ from .channels.telegram_commands import (
     stale_manual_units,
 )
 from .channels.unix_server import UnixRpcServer
-from .config.loader import ConfigError, ConfigLoader, ConfigSnapshot
+from .config.loader import CONFIG_FILES, ConfigError, ConfigLoader, ConfigSnapshot
 from .executor.service import RunExecutor
 from .housekeeping import Housekeeping
+from .jobs.service import JobService
+from .llm.provider import LlmProvider
+from .llm.service import LlmService
 from .logging_setup import configure_logging
 from .monitors import checks as monitor_checks
 from .monitors.service import MonitorService
@@ -111,12 +114,14 @@ class Daemon:
         notify: Callable[[str], None] | None = None,
         manual_runner: ManualRunner | None = None,
         rule_execute: Callable[..., Awaitable[Any]] | None = None,
+        llm_provider: LlmProvider | None = None,
     ) -> None:
         self._paths = paths
         self._injected = dict(outbox_transports or {})
         self._notify = notify if notify is not None else sd_notify
         self._manual_runner = manual_runner          # tests inject one with a fake executor
         self._rule_execute = rule_execute            # tests inject a fake run_script/systemctl executor
+        self._llm_provider = llm_provider            # tests inject a fake Ollama
 
         self._loader: ConfigLoader | None = None
         self._snapshot: ConfigSnapshot | None = None
@@ -128,6 +133,9 @@ class Daemon:
         self._reminders: ReminderService | None = None
         self._monitors: MonitorService | None = None
         self._rules: RuleEngine | None = None
+        self._jobs: JobService | None = None
+        self._llm: LlmService | None = None
+        self._faults: dict[str, bool] = {"desktop": False, "telegram": False}   # panel scenario switches
         self._executor: RunExecutor | None = None
         self._bus: EventBus | None = None
         self._outbox_sender: OutboxSender | None = None
@@ -277,12 +285,24 @@ class Daemon:
             desktop_enabled=lambda: self._desktop_enabled, telegram_enabled=lambda: self._telegram_on(),
             on_outbox=self._wake_outbox, on_run=self._wake_executor)
         self._bus.subscribe(self._rules.handle_event)
+        self._jobs = JobService(
+            db=self._db, snapshot=self._snapshot, audit=self._audit, runs=runs, definitions=definitions,
+            on_run=self._wake_executor)
+        self._llm = LlmService(
+            db=self._db, loader=self._loader, audit=self._audit, reminders=self._reminders,
+            jobs=self._jobs, runs=runs, rules=self._rules, monitors=self._monitors,
+            confirmations=ConfirmationRepo(self._db), outbox=self._outbox_repo,
+            provider=self._llm_provider, apply_document=self._apply_document_adopt,
+            on_confirmation_needed=self._llm_confirmation_needed, on_outbox=self._wake_outbox,
+            version=__version__, started_at=self._started_at)
 
     async def _reconcile(self, now: datetime, was_unclean: bool) -> None:
         interrupted = self._interrupt_unfinished(now)
         if interrupted:
             self._alert(f"assistantd: прервано запусков: {interrupted}")
         self._monitors.prepare(now)                          # spec §12.1 item 4: restore debounce candidates, due now
+        self._jobs.prepare(now)                              # restore job schedules, then apply misfire policies
+        await self._jobs.fire_due(now, at_start=True)
         await self._reminders.fire_due(now, at_start=True)   # anything overdue while off is missed (spec §12.1)
         if was_unclean:
             self._alert("assistantd: перезапуск после сбоя")
@@ -298,7 +318,12 @@ class Daemon:
                 outbox=self._outbox_repo, now=now)
         rules_expired = self._rules.expire_confirmations(now)
         rules_interrupted = self._rules.interrupt_confirmations(now)
-        if recovered["expired"] or recovered["interrupted"] or rules_expired or rules_interrupted:
+        llm_recovered = {"expired": 0, "interrupted": 0}
+        if self._llm is not None:
+            with self._db.transaction():
+                llm_recovered = self._llm.recover(now)
+        if (recovered["expired"] or recovered["interrupted"] or rules_expired or rules_interrupted
+                or llm_recovered["expired"] or llm_recovered["interrupted"]):
             self._wake_outbox()
 
     def _interrupt_unfinished(self, now: datetime) -> int:
@@ -321,7 +346,8 @@ class Daemon:
             self._make_telegram()
         transports.update(self._injected)                # what the caller gave replaces the transport of that channel
         self._outbox_sender = OutboxSender(db=self._db, repo=self._outbox_repo, transports=transports,
-                                           audit=self._audit)
+                                           audit=self._audit,
+                                           fault_checker=lambda channel: self._faults.get(channel, False))
 
     def _make_telegram(self) -> None:
         policy = self._snapshot.policy.telegram
@@ -333,7 +359,8 @@ class Daemon:
             status_provider=lambda: self._api.status_summary(),
             on_change=self._wake_change, on_outbox=self._wake_outbox,
             confirmations=ConfirmationRepo(self._db), manual=runner, audit=self._audit,
-            monitors_provider=lambda: self._monitors.views(), rules=self._rules)
+            monitors_provider=lambda: self._monitors.views(), rules=self._rules,
+            jobs=self._jobs, llm=self._llm)
         channel = TelegramChannel(token=self._telegram_token, allowed_user_ids=set(policy.allowed_user_ids),
                                   handler=handler, meta=self._meta)
         self._telegram_handler, self._telegram = handler, channel
@@ -344,7 +371,11 @@ class Daemon:
         api = Api(version=__version__, started_at=self._started_at, loader=self._loader, db=self._db,
                   reminders=self._reminders, outbox=self._outbox_repo, audit=self._audit,
                   status_extra=self._channels_status, reload_config=self.reload_config,
-                  doctor_checks=self.run_doctor, monitors=self._monitors, rules=self._rules)
+                  doctor_checks=self.run_doctor, monitors=self._monitors, rules=self._rules,
+                  jobs=self._jobs, llm=self._llm, apply_policy=self.apply_policy_document,
+                  on_outbox=self._wake_outbox, paths_provider=self._paths_info,
+                  faults_provider=lambda: dict(self._faults), set_fault=self._set_fault,
+                  housekeeping_run=self._housekeeping_now)
         api.register(dispatcher)
         self._dispatcher, self._api = dispatcher, api
         self._unix_server = UnixRpcServer(self._paths.socket_path, dispatcher)
@@ -361,14 +392,21 @@ class Daemon:
         return self._telegram_enabled and self._telegram is not None
 
     def _channels_status(self) -> dict[str, Any]:
-        return {"channels": {"desktop": self._desktop_enabled, "telegram": self._telegram_on()}}
+        return {
+            "channels": {"desktop": self._desktop_enabled, "telegram": self._telegram_on()},
+            "outbox_dead": self._outbox_repo.count_dead(),
+            "outbox_sent": self._outbox_repo.count_sent(),
+            "faults": dict(self._faults),
+        }
 
     async def _launch(self) -> None:
         self._run_housekeeping()                         # once right after reconciliation, then daily
         await self._unix_server.start()
         if self._http_server is not None:
             await self._http_server.start()
-        self._scheduler = Scheduler([self._reminders, self._monitors], now=utc_now)
+        self._scheduler = Scheduler(
+            [handler for handler in (self._reminders, self._monitors, self._jobs) if handler is not None],
+            now=utc_now)
         self._scheduler_task = asyncio.create_task(self._scheduler.run())
         self._outbox_task = asyncio.create_task(self._outbox_sender.run())
         self._executor.start()
@@ -582,11 +620,45 @@ class Daemon:
             log.error("assistantd: configuration is invalid: %s", "; ".join(exc.errors))
             self._config_error_alert(exc)
             raise
-        self._snapshot = snapshot
-        self._monitors.reload(snapshot, utc_now())
-        self._rules.reload(snapshot)
-        self._wake_scheduler()
+        await self._adopt_and_restart(old, snapshot)
+        return snapshot
+
+    async def apply_policy_document(self, document: dict) -> ConfigSnapshot:
+        """Validate a new policy document, write it atomically and adopt it (the panel editor)."""
+        if not self._started or self._stop_event.is_set():
+            raise RuntimeError("the daemon is not running")
+        async with self._reload_lock:
+            if self._stop_event.is_set():
+                raise RuntimeError("the daemon is not running")
+            old = self._snapshot
+            snapshot = self._loader.apply_policy_document(document)
+            await self._adopt_and_restart(old, snapshot)
+            return snapshot
+
+    def _apply_document_adopt(self, filename: str, document: dict) -> ConfigSnapshot:
+        """Synchronous apply used by an approved LLM config proposal (runs after the press commits)."""
+        old = self._snapshot
+        snapshot = self._loader.apply_document(filename, document)
+        with self._db.transaction():
+            self._adopt_snapshot(snapshot)
+        self._defer(self._after_adopt_restarts(old, snapshot))
+        return snapshot
+
+    async def _adopt_and_restart(self, old: ConfigSnapshot, snapshot: ConfigSnapshot) -> None:
+        self._adopt_snapshot(snapshot)
+        await self._after_adopt_restarts(old, snapshot)
+
+    def _adopt_snapshot(self, snapshot: ConfigSnapshot) -> None:
+        """Put a validated snapshot to work in every service (no awaits: safe in a transaction)."""
         old_desktop_enabled = self._desktop_enabled
+        self._snapshot = snapshot
+        if self._monitors is not None:
+            self._monitors.reload(snapshot, utc_now())
+        if self._rules is not None:
+            self._rules.reload(snapshot)
+        if self._jobs is not None:
+            self._jobs.reload(snapshot, utc_now())
+        self._wake_scheduler()
         self._apply_snapshot_flags(snapshot)
         allowed = set(snapshot.policy.telegram.allowed_user_ids) if snapshot.policy.telegram is not None else set()
         if self._telegram_handler is not None:
@@ -595,11 +667,12 @@ class Daemon:
             self._telegram.allowed_user_ids = set(allowed)
         if old_desktop_enabled != self._desktop_enabled:
             self._remake_desktop_transport()
+
+    async def _after_adopt_restarts(self, old: ConfigSnapshot, snapshot: ConfigSnapshot) -> None:
         if old.policy.network.http != snapshot.policy.network.http or old.api_token != snapshot.api_token:
             await self._restart_http(snapshot)
         if self._telegram_changed(old, snapshot):
             await self._restart_telegram(snapshot)
-        return snapshot
 
     def _telegram_changed(self, old: ConfigSnapshot, new: ConfigSnapshot) -> bool:
         old_enabled = old.policy.telegram is not None and old.telegram_token is not None
@@ -710,6 +783,50 @@ class Daemon:
             self._transports.update(self._injected)
             self._alert(f"assistantd: канал Telegram не запущен ({type(exc).__name__})", severity="critical")
 
+    # --- LLM confirmation delivery and panel helpers -----------------------------
+
+    def _llm_confirmation_needed(self, confirmation_id: int, summary: str, chat_id: int | None) -> None:
+        """Queue the Telegram inline buttons an LLM confirmation needs (fail-closed when unavailable)."""
+        if chat_id is None or not self._telegram_on():
+            return
+        keyboard = [[{"text": "✅ Выполнить", "callback_data": f"llm:approve:{confirmation_id}"},
+                     {"text": "❌ Отмена", "callback_data": f"llm:deny:{confirmation_id}"}]]
+        with self._db.transaction():
+            self._outbox_repo.enqueue(
+                channel="telegram",
+                payload={"text": f"LLM запрашивает действие:\n{summary}\n\nПодтвердить?",
+                         "chat_id": chat_id, "inline_keyboard": keyboard},
+                now=utc_now())
+        self._wake_outbox()
+
+    def _set_fault(self, channel: str, enabled: bool) -> dict[str, bool]:
+        self._faults[channel] = enabled
+        return dict(self._faults)
+
+    def _housekeeping_now(self) -> dict[str, int]:
+        return Housekeeping(db=self._db, outbox=self._outbox_repo, processed=self._processed_repo,
+                            retention=self._snapshot.policy.retention).run_once(utc_now())
+
+    def _paths_info(self) -> dict[str, Any]:
+        paths = self._paths
+        token_file = "secrets/api_token"
+        if self._snapshot is not None:
+            token_file = self._snapshot.policy.network.http.token_file
+        return {
+            "config_dir": str(paths.config_dir),
+            "data_dir": str(paths.data_dir),
+            "runtime_dir": str(paths.runtime_dir),
+            "db_path": str(paths.db_path),
+            "database": str(paths.db_path),
+            "db": str(paths.db_path),
+            "socket_path": str(paths.socket_path),
+            "socket": str(paths.socket_path),
+            "telegram_token_path": str(paths.telegram_token_path),
+            "api_token_path": str(paths.config_dir / token_file),
+            "secrets_dir": str(paths.config_dir / "secrets"),
+            "config_files": {name: str(paths.config_dir / name) for name in CONFIG_FILES},
+        }
+
     # --- housekeeping and the watchdog ---------------------------------------
 
     def _run_housekeeping(self) -> None:
@@ -738,6 +855,8 @@ class Daemon:
                     confirmations=ConfirmationRepo(self._db), audit=self._audit, now=now)
             if self._rules is not None:
                 self._rules.expire_confirmations(now)
+            if self._llm is not None:
+                self._llm.expire_overdue(now)
         except Exception:
             log.exception("assistantd: the overdue confirmations could not be expired")
 

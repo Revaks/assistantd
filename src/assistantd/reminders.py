@@ -1,5 +1,7 @@
 """Reminder service (spec §9.2): validation, audit and transactional delivery of reminders."""
 
+from __future__ import annotations
+
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
@@ -109,6 +111,29 @@ class ReminderService(DueHandler):
 
     def count_by_status(self) -> dict[str, int]:
         return self._repo.count_by_status()
+
+    # --- panel scenarios (system.simulate): test-only ways to make reminders due now ---------
+
+    async def simulate_missed(self, count: int) -> list[int]:
+        """Create `count` already-overdue reminders and fire them (with the misfire mark)."""
+        now = self._now()
+        created: list[int] = []
+        with self._db.transaction():
+            for index in range(count):
+                reminder = self._repo.add(
+                    text=f"Демо: просроченное напоминание №{index + 1}",
+                    due_at=now - timedelta(minutes=5 + index), created_by="user", now=now)
+                created.append(reminder.id)
+        await self.fire_due(now, at_start=True)
+        return created
+
+    async def simulate_clock_jump(self, seconds: int) -> int:
+        """Move pending reminders into the past by `seconds` and fire what became due."""
+        now = self._now()
+        with self._db.transaction():
+            moved = self._repo.shift_pending_due(-timedelta(seconds=seconds))
+        await self.fire_due(now)
+        return moved
 
     async def fire_due(self, now: datetime, *, at_start: bool = False) -> None:
         """Move every pending reminder due at `now` to `notified` and queue its messages.

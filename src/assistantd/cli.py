@@ -76,6 +76,15 @@ def _parser() -> argparse.ArgumentParser:
     for name in ("enable", "disable"):
         item = rsub.add_parser(name)
         item.add_argument("id")
+    jobs = commands.add_parser("jobs", help="list and run scheduled jobs")
+    jsub = jobs.add_subparsers(dest="jobs_command")
+    jsub.add_parser("list", help="show jobs")
+    jrun = jsub.add_parser("run", help="run a job now")
+    jrun.add_argument("id")
+    ask = commands.add_parser("ask", help="ask the LLM (free-form request through its tools)")
+    ask.add_argument("text", nargs="+")
+    ask.add_argument("--chat-id", type=int, default=None,
+                     help="Telegram chat id for confirmation buttons of mutating actions")
     runs = commands.add_parser("runs", help="show run history")
     runs.add_argument("id", nargs="?")
     runs.add_argument("--limit", type=int)
@@ -204,6 +213,43 @@ def _audit(args: argparse.Namespace, client: Any) -> int:
     return 0
 
 
+def _jobs(args: argparse.Namespace, client: Any) -> int:
+    if args.jobs_command == "run":
+        result = client.call("jobs.run", {"id": args.id})
+        print(f"{result.get('job_id')} run {result.get('run_id')}")
+        return 0
+    jobs = client.call("jobs.list")
+    if not jobs:
+        print("no jobs")
+        return 0
+    for item in jobs:
+        state = "disabled" if not item.get("enabled", True) else "enabled"
+        line = (f"{item.get('id', '?')} [{state}] schedule={item.get('schedule')} "
+                f"next={item.get('next_scheduled_at') or '-'}")
+        if item.get("running"):
+            line += f" running={item.get('active_run_id')}"
+        elif item.get("last_run_status"):
+            line += f" last={item['last_run_status']}"
+        print(line)
+    return 0
+
+
+def _ask(args: argparse.Namespace, client: Any) -> int:
+    params: dict[str, Any] = {"text": " ".join(args.text)}
+    if args.chat_id is not None:
+        params["chat_id"] = args.chat_id
+    # A model call plus its tool rounds can outlast the default 10 s socket timeout.
+    try:
+        result = client.call("llm.ask", params, timeout=300.0)
+    except TypeError:
+        result = client.call("llm.ask", params)
+    print(result.get("answer", ""))
+    if result.get("pending_confirmation_id") is not None:
+        print(f"pending confirmation: {result['pending_confirmation_id']} "
+              "(approve it with the Telegram buttons)", file=sys.stderr)
+    return 0
+
+
 def _doctor(client: Any) -> int:
     checks = client.call("doctor").get("checks", [])
     for check in checks:
@@ -232,6 +278,10 @@ def main(argv: list[str] | None = None, *, client_factory: Any = None) -> int:
             return _monitors(client)
         if args.command == "rules":
             return _rules(args, client)
+        if args.command == "jobs":
+            return _jobs(args, client)
+        if args.command == "ask":
+            return _ask(args, client)
         if args.command == "runs":
             return _runs(args, client)
         if args.command == "audit":

@@ -110,6 +110,18 @@ class ReminderRepo:
         )
         return cursor.rowcount == 1
 
+    def shift_pending_due(self, delta: timedelta) -> int:
+        """Move every pending reminder's due time by `delta` (the clock-jump scenario)."""
+        rows = self._db.conn.execute(
+            "SELECT id, due_at FROM reminders WHERE status = 'pending'").fetchall()
+        moved = 0
+        for row in rows:
+            cursor = self._db.conn.execute(
+                "UPDATE reminders SET due_at = ? WHERE id = ? AND status = 'pending'",
+                (format_utc(parse_utc(row["due_at"]) + delta), row["id"]))
+            moved += cursor.rowcount
+        return moved
+
     def count_by_status(self) -> dict[str, int]:
         counts = dict.fromkeys(STATUSES, 0)
         for row in self._db.conn.execute("SELECT status, COUNT(*) AS n FROM reminders GROUP BY status"):

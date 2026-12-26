@@ -43,8 +43,34 @@ export const DAEMON_METHODS = [
   "reminders.done",
   "reminders.snooze",
   "reminders.cancel",
+  "monitors.list",
+  "monitors.get",
+  "rules.list",
+  "rules.enable",
+  "rules.disable",
+  "runs.list",
+  "runs.get",
+  "jobs.list",
+  "jobs.get",
+  "jobs.run",
+  "outbox.list",
+  "outbox.retry",
+  "audit.tail",
+  "audit.list",
+  "config.get",
+  "config.apply",
   "config.reload",
   "doctor",
+  "housekeeping.run",
+  "system.fault",
+  "system.simulate",
+  "system.alert",
+  "system.methods",
+  "system.paths",
+  "system.api_token",
+  "llm.status",
+  "llm.ask",
+  "llm.propose_config",
 ] as const;
 
 const KNOWN_METHODS = new Set<string>(DAEMON_METHODS);
@@ -206,6 +232,24 @@ function reminderId(value: unknown): number {
   return id;
 }
 
+function stringId(value: unknown, name = "id"): string {
+  if (typeof value !== "string" || value === "") {
+    throw new RpcError(RPC_CODES.INVALID_PARAMS, `${name}: непустая строка`);
+  }
+  return value;
+}
+
+function optionalInt(value: unknown, name: string, out: Record<string, unknown>): void {
+  if (value === undefined || value === null) return;
+  out[name] = integerFrom(value, name);
+}
+
+function optionalString(value: unknown, name: string, out: Record<string, unknown>): void {
+  if (value === undefined || value === null) return;
+  if (typeof value !== "string") throw new RpcError(RPC_CODES.INVALID_PARAMS, `${name}: строка`);
+  out[name] = value;
+}
+
 /** Параметры панели → параметры Python-демона (строгие модели, extra=forbid). */
 export function adaptDaemonParams(
   method: string,
@@ -254,7 +298,104 @@ export function adaptDaemonParams(
     case "system.status":
     case "doctor":
     case "config.reload":
+    case "config.get":
+    case "monitors.list":
+    case "rules.list":
+    case "jobs.list":
+    case "housekeeping.run":
+    case "system.methods":
+    case "system.paths":
+    case "system.api_token":
+    case "llm.status":
       return {};
+    case "monitors.get":
+    case "rules.enable":
+    case "rules.disable":
+    case "jobs.get":
+    case "jobs.run":
+      return { id: stringId(params.id) };
+    case "runs.get":
+      return { id: stringId(params.id) };
+    case "runs.list": {
+      const out: Record<string, unknown> = {};
+      optionalInt(params.limit, "limit", out);
+      optionalString(params.def_type, "def_type", out);
+      optionalString(params.def_id, "def_id", out);
+      return out;
+    }
+    case "outbox.list": {
+      const out: Record<string, unknown> = {};
+      optionalString(params.status, "status", out);
+      optionalInt(params.limit, "limit", out);
+      return out;
+    }
+    case "outbox.retry":
+      return { id: reminderId(params.id) };
+    case "audit.tail": {
+      const out: Record<string, unknown> = {};
+      optionalInt(params.limit, "limit", out);
+      return out;
+    }
+    case "audit.list": {
+      const out: Record<string, unknown> = {};
+      optionalInt(params.limit, "limit", out);
+      optionalString(params.action, "action", out);
+      optionalString(params.actor, "actor", out);
+      optionalString(params.search, "search", out);
+      optionalInt(params.reminder_id, "reminder_id", out);
+      return out;
+    }
+    case "config.apply": {
+      const doc = params.policy ?? params;
+      if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+        throw new RpcError(RPC_CODES.INVALID_PARAMS, "policy: объект документа");
+      }
+      return { policy: doc };
+    }
+    case "system.fault": {
+      const channel = params.channel;
+      if (channel !== "desktop" && channel !== "telegram") {
+        throw new RpcError(RPC_CODES.INVALID_PARAMS, "channel: desktop | telegram");
+      }
+      return { channel, enabled: Boolean(params.enabled) };
+    }
+    case "system.simulate": {
+      const kind = params.kind;
+      if (kind !== "missed_reminders" && kind !== "clock_jump") {
+        throw new RpcError(RPC_CODES.INVALID_PARAMS, "kind: missed_reminders | clock_jump");
+      }
+      const out: Record<string, unknown> = { kind };
+      optionalInt(params.count, "count", out);
+      optionalInt(params.seconds, "seconds", out);
+      return out;
+    }
+    case "system.alert": {
+      if (typeof params.text !== "string" || params.text === "") {
+        throw new RpcError(RPC_CODES.INVALID_PARAMS, "text: непустая строка");
+      }
+      const severity = params.severity === undefined || params.severity === null ? "info" : params.severity;
+      if (severity !== "info" && severity !== "warning" && severity !== "critical") {
+        throw new RpcError(RPC_CODES.INVALID_PARAMS, "severity: info | warning | critical");
+      }
+      return { text: params.text, severity };
+    }
+    case "llm.ask": {
+      if (typeof params.text !== "string" || params.text === "") {
+        throw new RpcError(RPC_CODES.INVALID_PARAMS, "text: непустая строка");
+      }
+      const out: Record<string, unknown> = { text: params.text };
+      optionalInt(params.chat_id, "chat_id", out);
+      return out;
+    }
+    case "llm.propose_config": {
+      const target = params.target;
+      if (target !== "policy" && target !== "monitors" && target !== "rules" && target !== "jobs") {
+        throw new RpcError(RPC_CODES.INVALID_PARAMS, "target: policy | monitors | rules | jobs");
+      }
+      const out: Record<string, unknown> = { target, document: params.document };
+      optionalInt(params.chat_id, "chat_id", out);
+      return out;
+    }
     default:
       throw unsupportedMethod(method);
   }
@@ -310,6 +451,9 @@ export function adaptDaemonStatus(
     config_hash?: unknown;
     counts?: Record<string, unknown>;
     channels?: Record<string, unknown>;
+    outbox_dead?: unknown;
+    outbox_sent?: unknown;
+    faults?: Record<string, unknown>;
   };
   const uptimeRaw = Number(s.uptime_seconds ?? 0);
   const uptime = Number.isFinite(uptimeRaw) ? Math.max(0, Math.round(uptimeRaw)) : 0;
@@ -342,7 +486,15 @@ export function adaptDaemonStatus(
     scheduler: { ticks: 0, last_tick_at: null, tick_age_seconds: null, last_housekeeping_at: null },
     counts: {
       reminders: { pending, notified, done: 0, cancelled: 0, total: pending + notified },
-      outbox: { pending: outboxPending, sent: 0, dead: 0, total: outboxPending },
+      outbox: {
+        pending: outboxPending,
+        sent: Number(s.outbox_sent ?? s.counts?.outbox_sent ?? 0) || 0,
+        dead: Number(s.outbox_dead ?? s.counts?.outbox_dead ?? 0) || 0,
+        total:
+          outboxPending +
+          (Number(s.outbox_sent ?? s.counts?.outbox_sent ?? 0) || 0) +
+          (Number(s.outbox_dead ?? s.counts?.outbox_dead ?? 0) || 0),
+      },
     },
     channels: {
       desktop,
@@ -371,7 +523,7 @@ export function adaptDaemonStatus(
       token_configured: endpoint.transport === "http" ? Boolean(endpoint.token) : false,
       error: endpoint.error ?? null,
     },
-    faults: { desktop: false, telegram: false },
+    faults: { desktop: Boolean(s.faults?.desktop), telegram: Boolean(s.faults?.telegram) },
   };
 }
 
@@ -402,6 +554,72 @@ export function daemonLockedStatus(endpoint: DaemonEndpoint): StatusSnapshot {
   };
 }
 
+interface PythonOutbox {
+  id?: unknown;
+  channel?: unknown;
+  payload?: { text?: unknown; severity?: unknown } | null;
+  dedup_key?: unknown;
+  status?: unknown;
+  attempts?: unknown;
+  next_attempt_at?: unknown;
+  last_error?: unknown;
+  created_at?: unknown;
+  sent_at?: unknown;
+}
+
+function toOutboxRow(raw: unknown) {
+  const r = (raw && typeof raw === "object" ? raw : {}) as PythonOutbox;
+  const payload = r.payload && typeof r.payload === "object" ? r.payload : {};
+  return {
+    id: Number(r.id ?? 0),
+    channel: String(r.channel ?? "desktop"),
+    reminderId: null,
+    generation: null,
+    dedupKey: typeof r.dedup_key === "string" ? r.dedup_key : null,
+    payload: {
+      text: String(payload.text ?? ""),
+      severity: String(payload.severity ?? "info"),
+    },
+    status: (r.status as "pending" | "sent" | "dead") ?? "pending",
+    attempts: Number(r.attempts ?? 0),
+    nextAttemptAt: String(r.next_attempt_at ?? ""),
+    lastError: typeof r.last_error === "string" ? r.last_error : null,
+    createdAt: String(r.created_at ?? ""),
+    sentAt: typeof r.sent_at === "string" ? r.sent_at : null,
+  };
+}
+
+interface PythonAudit {
+  id?: unknown;
+  ts?: unknown;
+  actor?: unknown;
+  actor_id?: unknown;
+  action?: unknown;
+  target?: unknown;
+  args?: unknown;
+  result?: unknown;
+  detail?: unknown;
+}
+
+function toAuditRow(raw: unknown) {
+  const r = (raw && typeof raw === "object" ? raw : {}) as PythonAudit;
+  const action = String(r.action ?? "");
+  const targetNum = Number(r.target);
+  return {
+    id: Number(r.id ?? 0),
+    ts: String(r.ts ?? ""),
+    actor: String(r.actor ?? ""),
+    actorId: typeof r.actor_id === "string" ? r.actor_id : null,
+    action,
+    target: typeof r.target === "string" ? r.target : null,
+    argsRedacted: r.args ?? {},
+    result: String(r.result ?? ""),
+    detail: typeof r.detail === "string" ? r.detail : null,
+    reminderId:
+      action.startsWith("reminders.") && Number.isInteger(targetNum) && targetNum > 0 ? targetNum : null,
+  };
+}
+
 function adaptDaemonResult(
   method: string,
   result: unknown,
@@ -427,6 +645,46 @@ function adaptDaemonResult(
     case "reminders.done":
     case "reminders.cancel":
     case "reminders.snooze":
+      return result;
+    case "outbox.list":
+      return Array.isArray(result) ? result.map(toOutboxRow) : [];
+    case "outbox.retry":
+      return toOutboxRow(result);
+    case "audit.list":
+    case "audit.tail":
+      return Array.isArray(result) ? result.map(toAuditRow) : [];
+    case "config.get":
+      return result;
+    case "config.apply": {
+      const r = (result && typeof result === "object" ? result : {}) as {
+        hash?: unknown;
+        config_hash?: unknown;
+        reloaded?: unknown;
+        policy?: unknown;
+      };
+      const hash = typeof r.hash === "string" ? r.hash : typeof r.config_hash === "string" ? r.config_hash : "";
+      return { hash, config_hash: hash, reloaded: Boolean(r.reloaded ?? true), policy: r.policy };
+    }
+    case "monitors.list":
+    case "monitors.get":
+    case "rules.list":
+    case "rules.enable":
+    case "rules.disable":
+    case "runs.list":
+    case "runs.get":
+    case "jobs.list":
+    case "jobs.get":
+    case "jobs.run":
+    case "housekeeping.run":
+    case "system.fault":
+    case "system.simulate":
+    case "system.alert":
+    case "system.methods":
+    case "system.paths":
+    case "system.api_token":
+    case "llm.status":
+    case "llm.ask":
+    case "llm.propose_config":
       return result;
     case "doctor": {
       const obj = result && typeof result === "object" ? (result as { checks?: unknown }) : null;
@@ -465,10 +723,18 @@ function isDaemonReply(err: unknown): err is RpcError {
  * правильную подпись (data.label) и не тащим служебную метку наружу.
  */
 function fromDaemonReply(method: string, err: RpcError): RpcError {
-  if (err.code === -32002 && (method === "reminders.done" || method === "reminders.snooze" || method === "reminders.cancel")) {
+  const invalidState = new Set([
+    "reminders.done",
+    "reminders.snooze",
+    "reminders.cancel",
+    "outbox.retry",
+    "jobs.run",
+    "llm.propose_config",
+  ]);
+  if (err.code === -32002 && invalidState.has(method)) {
     return new RpcError(err.code, err.message, { label: "INVALID_STATE" });
   }
-  if (err.code === -32003 && method === "config.reload") {
+  if (err.code === -32003 && (method === "config.reload" || method === "config.apply" || method === "llm.ask")) {
     return new RpcError(err.code, err.message, { label: "CONFIG_ERROR" });
   }
   return new RpcError(err.code, err.message);
