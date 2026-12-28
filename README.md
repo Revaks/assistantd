@@ -22,7 +22,7 @@
   - HTTP `POST /rpc` (опционально, `network.http`): bearer-токен из `secrets/api_token` (0600, ≥ 32 байт), allowlist CIDR по реальному IP соединения, лимит неудачных попыток (`429`), тело до 1 МиБ (`413`), по умолчанию выключен;
   - методы: `system.status`, `reminders.add|list|done|snooze|cancel`, `monitors.list|get`, `rules.list|enable|disable`, `runs.list|get`, `jobs.list|get|run`, `outbox.list|retry`, `audit.tail|list`, `config.get|apply|reload`, `housekeeping.run`, `system.fault|simulate|alert|methods|paths|api_token`, `llm.status|ask|propose_config`, `doctor`.
 - **CLI `assistant`** (через Unix-сокет): `status`, `remind TEXT (--in DUR | --at TS)`, `reminders list|done|snooze|cancel`, `monitors`, `rules [list|enable|disable]`, `jobs [list|run <id>]`, `ask <текст…>` (LLM), `runs [ID] [--limit N]`, `audit [--limit N]`, `reload`, `doctor`; коды выхода 0 / 1 / 2.
-- **Жизненный цикл**: `daemon.lock` (один экземпляр, отказ под root), стартовая сверка (§12.1: прерванные runs, просроченные напоминания, восстановление подтверждений и кандидатов дебаунса мониторов), `sd_notify` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`), корректная остановка, JSON-логи, `doctor` (8 базовых проверок + `journal`/`sensors`/`ping`/`tailscale`, если настроены соответствующие мониторы).
+- **Жизненный цикл**: `daemon.lock` (один экземпляр, отказ под root), стартовая сверка (§12.1: прерванные runs, просроченные напоминания, восстановление подтверждений и кандидатов дебаунса мониторов), `sd_notify` (`READY=1`, `WATCHDOG=1`, `STOPPING=1`), корректная остановка, JSON-логи, `doctor` (11 базовых проверок + `journal`/`sensors`/`ping`/`tailscale`, если настроены соответствующие мониторы; проверка инструментов исполнения при их настройке).
 - **Аудит**: все действия и отказы политики в `audit_log`, секреты редактируются (`***`); reload мониторов пишет `monitor.removed`/`monitor.reset`.
 
 ### Мониторинг и алерты (Этап 2)
@@ -88,7 +88,7 @@ npm run build
 
 ## Что пока не реализовано
 
-- **Этап 6** — hardening по спецификации §14–15 (полный `assistant doctor` уже есть базово; нужны целевые нагрузочные/аварийные проверки и финальный чеклист на целевой системе).
+- **Этап 6** — hardening по спецификации §14–15: расширенная диагностика, изоляция outbox по каналам, контроль core workers, аварийные/нагрузочные тесты. Осталась приёмка на целевой системе: [инструкция установки и чеклист](docs/STAGE6-HARDENING.md).
 - Браузерных тестов UI нет: панель покрыта Vitest-тестами ядра, маршрутов и daemon-адаптации (`tests/web/`).
 - Для команд `/sh`/`/run` с `confirm: false` и аварийной остановки демона transient-юнит не восстанавливается на старте (его время ограничено `RuntimeMaxSec`); для подтверждённых команд юнит сохраняется в payload и останавливается при стартовой сверке.
 

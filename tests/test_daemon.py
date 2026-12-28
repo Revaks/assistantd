@@ -90,7 +90,7 @@ async def test_startup_reconciliation_misfire_and_unclean_restart(tmp_path):
 
 TELEGRAM_POLICY = "telegram:\n  allowed_user_ids: [1]\n"
 HTTP_TOKEN = "h" * 48
-CHECKS = ["config", "database", "scripts", "api_token", "http_server", "telegram", "desktop", "outbox"]
+CHECKS = ["config", "database", "scripts", "api_token", "http_server", "telegram", "desktop", "outbox", "socket", "workers", "recent_errors"]
 
 
 class FakeTelegram:
@@ -733,6 +733,9 @@ async def test_doctor_checks_every_part_of_the_daemon(tmp_path, monkeypatch):
             {"name": "telegram", "ok": True, "detail": "disabled"},
             {"name": "desktop", "ok": True, "detail": "/usr/bin/notify-send"},
             {"name": "outbox", "ok": True, "detail": "pending=0 dead=0"},
+            {"name": "socket", "ok": True, "detail": "listening, owner-only (0600)"},
+            {"name": "workers", "ok": True, "detail": "8 running"},
+            {"name": "recent_errors", "ok": True, "detail": "none"},
         ]
         assert (await rpc(p.socket_path, "doctor"))["result"] == {"checks": checks}
     finally:
@@ -1690,5 +1693,40 @@ async def test_turning_telegram_off_interrupts_manual_command_without_a_chat_mes
         assert db_rows(p, "SELECT COUNT(*) FROM outbox WHERE channel = 'telegram' "
                           "AND payload_json LIKE '%прервано%'") == [(0,)]
         assert db_rows(p, "SELECT COUNT(*) FROM audit_log WHERE action = 'outbox.dead'") == [(0,)]
+    finally:
+        await stopped(d)
+
+
+async def test_stage6_worker_failure_exits_dirty_and_stops_watchdog(tmp_path, monkeypatch):
+    p = paths(tmp_path)
+    notes = []
+    monkeypatch.setattr(daemon_module, "WATCHDOG_INTERVAL", .02)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=notes.append)
+    task = asyncio.create_task(d.run())
+    try:
+        await until(lambda: "WATCHDOG=1" in notes, what="watchdog heartbeat")
+        d._outbox_task.cancel()
+        with pytest.raises(RuntimeError, match="core worker stopped unexpectedly: outbox"):
+            await asyncio.wait_for(task, 5)
+        assert notes[-1] == "STOPPING=1"
+        assert db_rows(p, "SELECT value FROM meta WHERE key = 'last_shutdown_clean'") == [("0",)]
+    finally:
+        if not task.done():
+            await stopped(d)
+            await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_stage6_doctor_reports_socket_permissions_and_disk_drift(tmp_path):
+    p = paths(tmp_path)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        p.socket_path.chmod(0o666)
+        write_policy(p, "desktop: {enabled: false}\n")
+        checks = {c["name"]: c for c in await d.run_doctor()}
+        assert not checks["socket"]["ok"] and "0666" in checks["socket"]["detail"]
+        assert not checks["config"]["ok"] and "reload required" in checks["config"]["detail"]
+        assert d.snapshot.policy.desktop.enabled
+        assert p.socket_path.stat().st_mode & 0o777 == 0o666
     finally:
         await stopped(d)

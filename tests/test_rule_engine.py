@@ -615,3 +615,44 @@ def test_runs_list_get_and_audit_tail(tmp_path):
     assert detailed["steps"][0]["name"] == "notify-start" and detailed["steps"][0]["status"] == "dry_run"
     assert s.engine.list_runs(def_type="job") == []
     assert s.audit.tail(5)[0]["action"] == "rule.queued"
+
+
+async def test_stage6_alert_storm_is_bounded_and_replayed_confirm_is_deduplicated(tmp_path):
+    from assistantd.executor.service import RunExecutor
+
+    yaml = AUTO.replace("    when:", "    limits: {max_runs: 2, per: 1h}\n    when:")
+    s = build(tmp_path / "auto", yaml)
+    executor = RunExecutor(db=s.db, snapshot_provider=lambda: s.snapshot,
+                           outbox=s.outbox, audit=s.audit, config_dir=s.config_dir,
+                           now=s.clock, desktop_enabled=lambda: True, telegram_enabled=lambda: True)
+    for i in range(1, 501):
+        s.engine.handle_event(event(i))
+    assert len(s.runs.list()) == 1
+    assert await executor.run_next()
+    for i in range(501, 1001):
+        s.engine.handle_event(event(i))
+    assert await executor.run_next()
+    for i in range(1001, 1501):
+        s.engine.handle_event(event(i))
+    assert not await executor.run_next()
+    assert len(s.runs.list()) == 2
+    assert all(r.status == "succeeded" for r in s.runs.list())
+    assert len([item for item in msgs(s) if (item[2] or "").startswith("rule-rate:")]) == 2
+
+    c = build(tmp_path / "confirm", AUTO.replace("    when:", "    mode: confirm\n    when:"))
+    for _ in range(500):
+        c.engine.handle_event(event(1))
+    assert c.db.conn.execute("SELECT COUNT(*) FROM pending_confirmations").fetchone()[0] == 1
+    assert len(msgs(c)) == 1
+    assert c.engine.confirm_decision(1, "approve", user_id=7, now=T0)[1]
+    assert not c.engine.confirm_decision(1, "approve", user_id=7, now=T0)[1]
+    assert len(c.runs.list()) == 1
+
+    # Distinct events can request confirmation, but cannot flood the user.
+    bounded = build(tmp_path / "bounded", yaml.replace("    when:", "    mode: confirm\n    when:"))
+    for i in range(500):
+        bounded.engine.handle_event(event(i + 1))
+    assert bounded.confirmations.count_live_rule_requests("disk-cleanup", T0) == 2
+    assert len(msgs(bounded)) == 2
+    assert bounded.engine.expire_confirmations(T0 + timedelta(minutes=10)) == 2
+    assert msgs(bounded) == []  # obsolete approval buttons never sent after recovery

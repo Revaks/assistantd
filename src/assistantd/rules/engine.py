@@ -141,11 +141,20 @@ class RuleEngine:
                 return False, False
 
             if rule.mode == "confirm":
+                if self._confirmations.has_rule_event(rule.id, dedup_key):
+                    self._audit_rule(rule, "rule.dedup_skipped", "dedup_skipped",
+                                     detail=f"event {event.id} already awaiting confirmation")
+                    return False, False
                 if not self._telegram_enabled():
                     run_id = self._create_cancelled(rule.id, event.id, event.payload, dedup_key, now,
                                                     "telegram unavailable")
                     self._audit_rule(rule, "rule.confirm_unavailable", "denied",
                                      detail="telegram unavailable", run_id=run_id)
+                    return False, False
+                pending = self._confirmations.count_live_rule_requests(rule.id, now)
+                if started + pending >= max_runs:
+                    self._audit_rule(rule, "rule.confirm_limit", "rate_limited",
+                                     detail=f"{started} started + {pending} pending / {max_runs}")
                     return False, False
                 return self._request_confirmation(rule, event, dedup_key, now), False
 
@@ -177,7 +186,8 @@ class RuleEngine:
             {"text": BUTTON_DENY, "callback_data": f"confirm:{confirmation_id}:deny"},
         ]]
         enqueued = self._outbox.enqueue(
-            channel="telegram", payload={"text": text, "inline_keyboard": keyboard}, now=now)
+            channel="telegram", payload={"text": text, "inline_keyboard": keyboard}, now=now,
+            dedup_key=f"rule-confirm:{confirmation_id}:telegram")
         self._audit_rule(rule, "rule.confirm_requested", "requested",
                          detail=f"confirmation {confirmation_id}")
         return enqueued is not None
@@ -333,6 +343,8 @@ class RuleEngine:
         self, confirmation: Confirmation, action: str, result: str, detail: str, *, actor: str,
         actor_id: str | None, run_id: str | None = None,
     ) -> None:
+        # A resolved request must not arrive with obsolete buttons after an outage.
+        self._outbox.discard_pending(f"rule-confirm:{confirmation.id}")
         self._audit.write(
             actor=actor, actor_id=actor_id, action=action, target=confirmation.def_id,
             args={"confirmation": confirmation.id}, result=result, detail=detail, run_id=run_id)

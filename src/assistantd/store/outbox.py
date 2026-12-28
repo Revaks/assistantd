@@ -9,6 +9,17 @@ from ..timeutil import format_utc, parse_utc
 from .db import Database
 
 
+def _channel_filter(channel: str | None, exclude_channels: tuple[str, ...]) -> tuple[str, list[str]]:
+    sql, args = "", []
+    if channel is not None:
+        sql += " AND channel = ?"
+        args.append(channel)
+    if exclude_channels:
+        sql += " AND channel NOT IN (" + ",".join("?" for _ in exclude_channels) + ")"
+        args.extend(exclude_channels)
+    return sql, args
+
+
 @dataclass(frozen=True)
 class OutboxMessage:
     id: int
@@ -67,17 +78,21 @@ class OutboxRepo:
         row = self._db.conn.execute("SELECT * FROM outbox WHERE id = ?", (message_id,)).fetchone()
         return None if row is None else _message(row)
 
-    def due(self, now: datetime, *, limit: int = 50) -> list[OutboxMessage]:
+    def due(self, now: datetime, *, limit: int = 50, channel: str | None = None,
+            exclude_channels: tuple[str, ...] = ()) -> list[OutboxMessage]:
+        condition, args = _channel_filter(channel, exclude_channels)
         rows = self._db.conn.execute(
-            "SELECT * FROM outbox WHERE status = 'pending' AND next_attempt_at <= ? "
-            "ORDER BY next_attempt_at, id LIMIT ?",
-            (format_utc(now), limit),
+            "SELECT * FROM outbox WHERE status = 'pending' AND next_attempt_at <= ?"
+            + condition + " ORDER BY next_attempt_at, id LIMIT ?",
+            (format_utc(now), *args, limit),
         )
         return [_message(row) for row in rows]
 
-    def next_due_at(self) -> datetime | None:
+    def next_due_at(self, *, channel: str | None = None,
+                    exclude_channels: tuple[str, ...] = ()) -> datetime | None:
+        condition, args = _channel_filter(channel, exclude_channels)
         row = self._db.conn.execute(
-            "SELECT MIN(next_attempt_at) FROM outbox WHERE status = 'pending'").fetchone()
+            "SELECT MIN(next_attempt_at) FROM outbox WHERE status = 'pending'" + condition, args).fetchone()
         return None if row[0] is None else parse_utc(row[0])
 
     def mark_sent(self, message_id: int, *, now: datetime) -> None:

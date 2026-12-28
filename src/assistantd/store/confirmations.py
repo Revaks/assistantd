@@ -84,6 +84,19 @@ class ConfirmationRepo:
             "SELECT * FROM pending_confirmations WHERE id = ?", (confirmation_id,)).fetchone()
         return None if row is None else _confirmation(row)
 
+    def has_rule_event(self, def_id: str, dedup_key: str) -> bool:
+        """A replay of the same event must not create another approval button."""
+        row = self._db.conn.execute(
+            "SELECT 1 FROM pending_confirmations WHERE kind = 'rule' AND def_id = ? "
+            "AND json_extract(run_payload_json, '$.dedup_key') = ? LIMIT 1",
+            (def_id, dedup_key)).fetchone()
+        return row is not None
+
+    def count_live_rule_requests(self, def_id: str, now: datetime) -> int:
+        return self._db.conn.execute(
+            "SELECT COUNT(*) FROM pending_confirmations WHERE kind = 'rule' AND def_id = ? "
+            "AND status = 'pending' AND expires_at > ?", (def_id, format_utc(now))).fetchone()[0]
+
     def claim(self, confirmation_id: int, status: str, *, now: datetime) -> bool:
         """pending → approved/denied, only while still pending and not overdue; True when this call won."""
         if status not in (APPROVED, DENIED):

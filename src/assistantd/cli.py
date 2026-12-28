@@ -251,11 +251,11 @@ def _ask(args: argparse.Namespace, client: Any) -> int:
 
 
 def _doctor(client: Any) -> int:
-    checks = client.call("doctor").get("checks", [])
+    checks = client.call("doctor", timeout=45.0).get("checks", [])
     for check in checks:
         mark = "OK" if check.get("ok") else "FAIL"
         print(f"{mark} {check.get('name')}: {check.get('detail', '')}")
-    return 0 if all(check.get("ok") for check in checks) else 1
+    return 0 if checks and all(check.get("ok") for check in checks) else 1
 
 
 def main(argv: list[str] | None = None, *, client_factory: Any = None) -> int:
