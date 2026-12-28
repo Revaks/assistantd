@@ -333,7 +333,8 @@ class Daemon:
         transports.update(self._injected)                # what the caller gave replaces the transport of that channel
         self._outbox_sender = OutboxSender(db=self._db, repo=self._outbox_repo, transports=transports,
                                            audit=self._audit,
-                                           fault_checker=lambda channel: self._faults.get(channel, False))
+                                           fault_checker=lambda channel: self._faults.get(channel, False),
+                                           channel_paused=lambda channel: channel == "telegram" and not self._telegram_on())
 
     def _make_telegram(self) -> None:
         policy = self._snapshot.policy.telegram
@@ -682,7 +683,10 @@ class Daemon:
         if old.policy.network.http != snapshot.policy.network.http or old.api_token != snapshot.api_token:
             await self._restart_http(snapshot)
         if self._telegram_changed(old, snapshot):
-            await self._restart_telegram(snapshot)
+            try:
+                await self._restart_telegram(snapshot)
+            finally:
+                self._wake_outbox()  # a paused Telegram queue may now have a transport
 
     def _telegram_changed(self, old: ConfigSnapshot, new: ConfigSnapshot) -> bool:
         old_enabled = old.policy.telegram is not None and old.telegram_token is not None

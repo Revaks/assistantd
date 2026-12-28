@@ -412,3 +412,32 @@ async def test_unexpected_transport_cancellation_is_retried(tmp_path):
     mid = r.repo.enqueue(channel="telegram", payload={"text": "x"}, now=T0)
     assert await r.sender.process_due(T0) == 1
     assert r.repo.get(mid).status == "pending" and r.repo.get(mid).attempts == 1
+
+
+async def test_paused_channel_preserves_pending_until_reenabled(tmp_path):
+    db = Database(tmp_path / "state.db")
+    db.open()
+    repo = OutboxRepo(db)
+    desktop, telegram = Transport(), Transport()
+    transports = {"desktop": desktop}
+    paused = True
+    sender = OutboxSender(db=db, repo=repo, transports=transports,
+                          now_fn=lambda: T0, channel_paused=lambda ch: ch == "telegram" and paused)
+    mid = repo.enqueue(channel="telegram", payload={"text": "wait"}, now=T0)
+    repo.enqueue(channel="desktop", payload={"text": "now"}, now=T0)
+    task = asyncio.create_task(sender.run())
+    try:
+        async with asyncio.timeout(2):
+            while not desktop.sent:
+                await asyncio.sleep(.01)
+            assert repo.get(mid).status == "pending" and repo.get(mid).attempts == 0
+            transports["telegram"] = telegram
+            paused = False
+            sender.wake()
+            while not telegram.sent:
+                await asyncio.sleep(.01)
+        assert repo.get(mid).status == "sent"
+    finally:
+        sender.stop()
+        await asyncio.wait_for(task, 2)
+        db.close()

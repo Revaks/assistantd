@@ -106,7 +106,9 @@ journalctl --user -u assistantd -n 100 --no-pager
 
 Для отладки: `assistant status`, `assistant runs`, `assistant audit --limit 50`,
 журнал systemd. Outbox хранит результат независимо от Telegram. После
-сбоя Telegram доставка desktop и новые напоминания продолжаются. Повторы
+сбоя Telegram доставка desktop и новые напоминания продолжаются. При
+явном выключении Telegram уже сохранённые pending-сообщения ждут
+повторного включения, не расходуя попытки. Повторы
 Telegram имеют backoff/Retry-After; после исчерпания попыток сообщение остаётся
 в dead, а не теряется (ручной retry через панель / RPC `outbox.retry`).
 Перед retry убедитесь, что уведомление ещё актуально.

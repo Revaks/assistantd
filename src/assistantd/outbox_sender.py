@@ -34,9 +34,12 @@ class _ChannelDue:
 
     def __init__(self, sender: "OutboxSender", channel: str | None) -> None:
         self.sender = sender
+        self.channel = channel
         self.options = {"channel": channel, "exclude_channels": CHANNELS if channel is None else ()}
 
     def next_due(self) -> datetime | None:
+        if self.channel is not None and self.sender._paused(self.channel):
+            return None
         return self.sender._repo.next_due_at(**self.options)
 
     async def fire_due(self, now: datetime) -> None:
@@ -66,6 +69,7 @@ class OutboxSender(DueHandler):
         max_attempts: int = 10,
         send_timeout: float = 30.0,
         fault_checker: Callable[[str], bool] | None = None,
+        channel_paused: Callable[[str], bool] = lambda channel: False,
     ) -> None:
         self._db = db
         self._repo = repo
@@ -74,6 +78,7 @@ class OutboxSender(DueHandler):
         self._audit = audit
         self._max_attempts = max_attempts
         self._send_timeout = send_timeout
+        self._paused = channel_paused
         self._fault_checker = fault_checker        # panel scenario: pretend a channel is failing
         self._loops: list[Scheduler] = []
         self._stopped = False
@@ -120,6 +125,8 @@ class OutboxSender(DueHandler):
         for message in self._repo.due(now, channel=channel, exclude_channels=exclude_channels):
             if self._stopped:
                 break
+            if self._paused(message.channel):
+                continue
             # Earlier sends awaited I/O; a reminder could have been completed,
             # snoozed, or its message rescheduled during that wait.
             current = self._repo.get(message.id)
@@ -185,8 +192,8 @@ class OutboxSender(DueHandler):
                 raise asyncio.CancelledError
             self._repo.mark_sent(message.id, now=max(now, self._now()))
             return
-        if self._repo.get(message.id) is None:
-            return                    # discarded while the send was in flight: nothing is left to record
+        if self._repo.get(message.id) is None or self._paused(message.channel):
+            return          # discarded or channel disabled while the send was in flight
         attempts = message.attempts + 1
         if message.channel in SINGLE_ATTEMPT_CHANNELS or not retryable or attempts >= self._max_attempts:
             self._kill(message, attempts=attempts, error=error)
