@@ -2,7 +2,9 @@
 
 import os
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import TZPATH
 
 import pytest
 
@@ -12,7 +14,8 @@ from assistantd.cli import main as cli_main
 from assistantd.config.jobs import JobConfig
 from assistantd.config.loader import ConfigError, ConfigLoader
 from assistantd.executor.service import RunExecutor
-from assistantd.jobs.schedule import next_after, prev_at_or_before
+from assistantd.jobs import schedule as job_schedule
+from assistantd.jobs.schedule import job_timezone, next_after, prev_at_or_before
 from assistantd.jobs.service import JobDisabledError, JobOverlapError, JobService
 from assistantd.manual_run import ManualOutcome, ManualRunner
 from assistantd.reminders import ReminderService
@@ -178,6 +181,61 @@ def test_cron_uses_the_job_timezone():
     # inclusive: the moment itself counts as "at or before"
     moment = datetime(2026, 12, 19, 0, 0, tzinfo=timezone.utc)
     assert prev_at_or_before(job, moment) == moment
+
+
+def test_system_timezone_keeps_winter_and_summer_offsets(monkeypatch):
+    monkeypatch.setenv("TZ", "Europe/Prague")
+    job = JobConfig.model_validate({
+        "id": "nightly", "schedule": "0 3 * * *", "timezone": "system",
+        "steps": [{"tool": "notify", "args": {"text": "x"}}]})
+    for month, hour in ((1, 2), (7, 1)):
+        start = datetime(2026, month, 1, 0, tzinfo=timezone.utc)
+        expected = start.replace(hour=hour)
+        assert next_after(job, start) == expected
+        assert prev_at_or_before(job, expected) == expected
+        at = job.model_copy(update={"schedule": job_schedule.AtSchedule(at=f"2026-{month:02d}-01T03:00:00")})
+        assert next_after(at, start) == expected
+
+
+def test_system_timezone_reads_localtime_when_tz_is_unset(tmp_path, monkeypatch):
+    monkeypatch.delenv("TZ", raising=False)
+    source = next((Path(p) / "Europe/Prague" for p in TZPATH if (Path(p) / "Europe/Prague").is_file()), None)
+    if source is None:
+        pytest.skip("system IANA tzdata file not installed")
+    localtime = tmp_path / "localtime"
+    localtime.write_bytes(source.read_bytes())
+    monkeypatch.setattr(job_schedule, "SYSTEM_ZONE_FILE", localtime)
+    zone = job_timezone("system")
+    assert datetime(2026, 1, 1, tzinfo=zone).utcoffset() == timedelta(hours=1)
+    assert datetime(2026, 7, 1, tzinfo=zone).utcoffset() == timedelta(hours=2)
+
+
+@pytest.mark.parametrize(("start", "expected"), [
+    (datetime(2026, 3, 28, 8, tzinfo=timezone.utc), datetime(2026, 3, 29, 7, tzinfo=timezone.utc)),
+    (datetime(2026, 10, 24, 7, tzinfo=timezone.utc), datetime(2026, 10, 25, 8, tzinfo=timezone.utc)),
+])
+def test_daily_cron_preserves_wall_clock_across_dst_transition(monkeypatch, start, expected):
+    monkeypatch.setenv("TZ", "Europe/Prague")
+    job = JobConfig.model_validate({
+        "id": "morning", "schedule": "0 9 * * *",
+        "steps": [{"tool": "notify", "args": {"text": "x"}}]})
+    assert next_after(job, start) == expected
+    assert prev_at_or_before(job, expected) == expected
+    assert prev_at_or_before(job, expected - timedelta(microseconds=1)) == start
+
+
+def test_cron_skips_nonexistent_minute_and_fires_repeated_minute_once(monkeypatch):
+    monkeypatch.setenv("TZ", "Europe/Prague")
+    job = JobConfig.model_validate({
+        "id": "nightly", "schedule": "30 2 * * *",
+        "steps": [{"tool": "notify", "args": {"text": "x"}}]})
+    spring_start = datetime(2026, 3, 28, 1, 30, tzinfo=timezone.utc)
+    assert next_after(job, spring_start) == datetime(2026, 3, 30, 0, 30, tzinfo=timezone.utc)
+    autumn_start = datetime(2026, 10, 24, 0, 30, tzinfo=timezone.utc)
+    first = datetime(2026, 10, 25, 0, 30, tzinfo=timezone.utc)
+    assert next_after(job, autumn_start) == first
+    assert next_after(job, first) == datetime(2026, 10, 26, 1, 30, tzinfo=timezone.utc)
+    assert prev_at_or_before(job, datetime(2026, 10, 25, 1, 15, tzinfo=timezone.utc)) == first
 
 
 def test_interval_and_at_schedules():

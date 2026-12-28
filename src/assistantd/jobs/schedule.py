@@ -4,21 +4,48 @@ anchor, and one-off moments. All results are timezone-aware UTC datetimes."""
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime, timedelta, tzinfo
-from zoneinfo import ZoneInfo
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from croniter import croniter
+from dateutil.tz import gettz
 
 from ..config.jobs import AtSchedule, EverySchedule, JobConfig
 from ..timeutil import parse_duration
 
+SYSTEM_ZONE_FILE = Path("/etc/localtime")
+
 
 def job_timezone(name: str) -> tzinfo:
     """The job's timezone: the system zone for `system`, otherwise the named IANA zone."""
-    if name == "system":
-        local = datetime.now().astimezone().tzinfo
-        return local if local is not None else UTC
-    return ZoneInfo(name)
+    if name != "system":
+        return ZoneInfo(name)
+    # datetime.now().astimezone().tzinfo only captures today's offset. Read the
+    # actual timezone rules instead, so future dates keep the right DST offset.
+    override = os.environ.get("TZ")
+    if override is not None:
+        override = override.removeprefix(":")
+        if not override:
+            return UTC
+        if not os.path.isabs(override):
+            try:
+                return ZoneInfo(override)
+            except ZoneInfoNotFoundError:
+                # POSIX TZ strings (for example UTC0) are not IANA zone names.
+                zone = gettz(override)
+                if zone is None:
+                    raise ValueError(f"unknown system timezone '{override}'") from None
+                return zone
+        with open(override, "rb") as handle:
+            return ZoneInfo.from_file(handle)
+    try:
+        with SYSTEM_ZONE_FILE.open("rb") as handle:
+            return ZoneInfo.from_file(handle)
+    except FileNotFoundError:
+        # On Linux, an absent /etc/localtime means UTC.
+        return UTC
 
 
 def parse_at(value: str, tz: tzinfo) -> datetime:
@@ -29,8 +56,34 @@ def parse_at(value: str, tz: tzinfo) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def _cron_next(expr: str, after_local: datetime) -> datetime:
-    return croniter(expr, after_local).get_next(datetime)
+def _cron_moment(expr: str, instant: datetime, tz: tzinfo, *, forward: bool) -> datetime:
+    """Find a cron wall-clock minute, then convert it to an actual UTC occurrence.
+
+    croniter's DST adjustment differs across versions and can shift even unambiguous
+    hours. Iterate naive local minutes instead: skip nonexistent spring-forward
+    minutes and choose the first occurrence of a repeated autumn minute.
+    """
+    aware = instant.astimezone(tz)
+    local = aware.replace(tzinfo=None)
+    if not forward:
+        if aware.fold:
+            # During the second copy of a repeated interval, a wall-clock minute
+            # later than the current local time may already have fired in its first copy.
+            first_offset = aware.replace(fold=0).utcoffset()
+            second_offset = aware.utcoffset()
+            if first_offset is not None and second_offset is not None:
+                local += first_offset - second_offset
+        # get_prev is strict. Include the current minute without accidentally
+        # rounding up to the following minute when instant has fractional seconds.
+        local = local.replace(second=0, microsecond=0) + timedelta(seconds=1)
+    iterator = croniter(expr, local)
+    while True:
+        candidate = iterator.get_next(datetime) if forward else iterator.get_prev(datetime)
+        occurrence = candidate.replace(tzinfo=tz, fold=0).astimezone(UTC)
+        if occurrence.astimezone(tz).replace(tzinfo=None) != candidate:
+            continue  # no such wall-clock minute on this date
+        if (forward and occurrence > instant) or (not forward and occurrence <= instant):
+            return occurrence
 
 
 def next_after(job: JobConfig, after: datetime, *, anchor_at: datetime | None = None) -> datetime | None:
@@ -38,7 +91,7 @@ def next_after(job: JobConfig, after: datetime, *, anchor_at: datetime | None = 
     tz = job_timezone(job.timezone)
     schedule = job.schedule
     if isinstance(schedule, str):
-        return _cron_next(schedule, after.astimezone(tz)).astimezone(UTC)
+        return _cron_moment(schedule, after, tz, forward=True)
     if isinstance(schedule, EverySchedule):
         if anchor_at is None:
             return None                       # the service sets the anchor before asking
@@ -61,9 +114,7 @@ def prev_at_or_before(job: JobConfig, instant: datetime, *, anchor_at: datetime 
     tz = job_timezone(job.timezone)
     schedule = job.schedule
     if isinstance(schedule, str):
-        # get_prev is strict, so step one second past the instant to include a moment on it.
-        local = instant.astimezone(tz) + timedelta(seconds=1)
-        return croniter(schedule, local).get_prev(datetime).astimezone(UTC)
+        return _cron_moment(schedule, instant, tz, forward=False)
     if isinstance(schedule, EverySchedule):
         if anchor_at is None:
             return None

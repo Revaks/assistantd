@@ -34,7 +34,7 @@ from .executor.service import RunExecutor
 from .housekeeping import Housekeeping
 from .jobs.service import JobService
 from .llm.provider import LlmProvider
-from .llm.service import LlmService
+from .llm.service import LlmService, confirmation_message
 from .logging_setup import configure_logging
 from .monitors import checks as monitor_checks
 from .monitors.service import MonitorService
@@ -794,7 +794,7 @@ class Daemon:
         with self._db.transaction():
             self._outbox_repo.enqueue(
                 channel="telegram",
-                payload={"text": f"LLM запрашивает действие:\n{summary}\n\nПодтвердить?",
+                payload={"text": confirmation_message(summary),
                          "chat_id": chat_id, "inline_keyboard": keyboard},
                 now=utc_now())
         self._wake_outbox()

@@ -11,8 +11,8 @@ from assistantd.audit import AuditLogger
 from assistantd.channels.telegram_commands import TelegramCommandHandler
 from assistantd.config.loader import ConfigLoader
 from assistantd.jobs.service import JobService
-from assistantd.llm.provider import LlmUnavailableError
-from assistantd.llm.service import LlmService
+from assistantd.llm.provider import LlmError, LlmUnavailableError
+from assistantd.llm.service import LlmService, confirmation_message
 from assistantd.reminders import ReminderService
 from assistantd.rpc import RpcDispatcher
 from assistantd.store.confirmations import ConfirmationRepo
@@ -242,6 +242,23 @@ async def test_tool_call_limit_is_enforced(tmp_path):
     s = build(tmp_path, provider=provider, max_calls=1)
     result = await s.llm.ask("покажи напоминания", origin="telegram", actor_id="1", chat_id=1, user_id=1)
     assert result.declined == ["reminders_list"]
+    assert result.text == "Лимит исчерпан."
+    assert provider.requests[-1]["tools"] is None
+
+
+@pytest.mark.parametrize("max_calls", [0, 1, 3])
+async def test_tool_limit_terminates_even_if_model_ignores_removed_tools(tmp_path, max_calls):
+    call = tool_call("reminders_add", {"text": "чай", "in": "10m"})
+    # There is deliberately no final text response. Asking again would exhaust the fake.
+    provider = FakeProvider([call] * (max_calls + 1))
+    s = build(tmp_path, provider=provider, max_calls=max_calls, confirm=False)
+    result = await s.llm.ask("напомни", origin="cli", actor_id="user")
+    assert len(provider.requests) == max_calls + 1
+    assert provider.requests[-1]["tools"] is None
+    assert len(s.reminders.list()) == max_calls
+    assert result.declined == ["reminders_add"]
+    assert "лимит" in result.text
+    assert any(r[3] == "denied" and r[4] == "tool_call_limit" for r in audit_rows(s))
 
 
 async def test_jobs_run_tool_goes_through_confirmation(tmp_path):
@@ -296,6 +313,89 @@ async def test_config_proposal_applies_only_after_confirmation(tmp_path):
     assert s.confirmations.get(cid).resolved_at is not None
     texts = [m.payload["text"] for m in s.outbox.list() if m.channel == "telegram"]
     assert any("перезагружена" in t for t in texts)
+
+
+def _job_document(text="обновлённое задание"):
+    return {"jobs": [{"id": "nightly", "schedule": {"every": "24h"},
+                      "steps": [{"tool": "notify", "args": {"text": text}}]}]}
+
+
+@pytest.mark.parametrize("text", ["x" * 4100, "😀" * 2050])
+async def test_oversized_config_diff_has_no_confirmation(tmp_path, text):
+    document = _job_document(text)
+    provider = FakeProvider([
+        tool_call("config_propose", {"target": "jobs", "document": document}),
+        text_answer("Изменение слишком большое."),
+    ])
+    sent = []
+    s = build(tmp_path, provider=provider,
+              on_confirmation_needed=lambda *args: sent.append(args))
+    before = (s.config_dir / "jobs.yaml").read_text()
+
+    with pytest.raises(LlmError, match="diff слишком велик"):
+        await s.llm.propose_config("jobs", document, chat_id=1, user_id=1)
+    result = await s.llm.ask("измени job", origin="telegram", actor_id="1", chat_id=1, user_id=1)
+    assert result.pending_confirmation_id is None
+    assert not sent
+    assert s.confirmations.overdue_pending(now=T0 + timedelta(days=1), kinds=("llm_action",)) == []
+    assert (s.config_dir / "jobs.yaml").read_text() == before
+
+
+async def test_config_confirmation_displays_entire_diff(tmp_path):
+    sent = []
+    s = build(tmp_path, on_confirmation_needed=lambda cid, summary, chat: sent.append(summary))
+    proposal = await s.llm.propose_config("jobs", _job_document("😀" * 1700 + " tail"),
+                                         chat_id=1, user_id=1)
+    message = confirmation_message(sent[0])
+    assert proposal.diff in message
+    assert " tail" in message and message.endswith("Подтвердить?")
+    assert len(message.encode("utf-16-le")) // 2 <= 4096
+
+
+@pytest.mark.parametrize("filename", ["jobs.yaml", "policy.yaml"])
+async def test_config_proposal_is_denied_after_file_changes(tmp_path, filename):
+    s = build(tmp_path)
+    proposal = await s.llm.propose_config("jobs", _job_document(), chat_id=1, user_id=1)
+    path = s.config_dir / filename
+    newer = path.read_text() + "\n# manually edited after the proposal\n"
+    path.write_text(newer)
+    reply, _, post = s.llm.confirm_decision(proposal.confirmation_id, "approve",
+                                            user_id=1, chat_id=1, now=T0)
+    assert post is None and "устарело" in reply
+    assert s.confirmations.get(proposal.confirmation_id).status == "denied"
+    assert path.read_text() == newer
+    assert any(r[3] == "denied" and r[4] == "config_changed" for r in audit_rows(s))
+
+
+async def test_config_proposal_rechecks_after_button_before_write(tmp_path):
+    s = build(tmp_path)
+    proposal = await s.llm.propose_config("jobs", _job_document(), chat_id=1, user_id=1)
+    _, _, post = s.llm.confirm_decision(proposal.confirmation_id, "approve",
+                                       user_id=1, chat_id=1, now=T0)
+    assert post is not None
+    path = s.config_dir / "jobs.yaml"
+    newer = path.read_text() + "\n# edited before post-commit task ran\n"
+    path.write_text(newer)
+    await post()
+    assert path.read_text() == newer
+    assert s.confirmations.get(proposal.confirmation_id).status == "denied"
+    assert any("конфигурация изменилась" in m.payload["text"] for m in s.outbox.list())
+
+
+async def test_legacy_config_confirmation_without_fingerprint_is_denied(tmp_path):
+    s = build(tmp_path)
+    proposal = await s.llm.propose_config("jobs", _job_document(), chat_id=1, user_id=1)
+    stored = s.confirmations.get(proposal.confirmation_id)
+    payload = stored.payload
+    payload["arguments"].pop("base_hash")
+    legacy_id = s.confirmations.create(
+        kind="llm_action", def_type="llm", def_id="jobs.yaml", payload=payload,
+        channel="telegram", user_id=1, created_at=T0, expires_at=T0 + timedelta(minutes=10))
+    before = (s.config_dir / "jobs.yaml").read_text()
+    reply, _, post = s.llm.confirm_decision(legacy_id, "approve", user_id=1, chat_id=1, now=T0)
+    assert post is None and "устарело" in reply
+    assert s.confirmations.get(legacy_id).status == "denied"
+    assert (s.config_dir / "jobs.yaml").read_text() == before
 
 
 async def test_invalid_config_proposal_is_rejected_before_confirmation(tmp_path):

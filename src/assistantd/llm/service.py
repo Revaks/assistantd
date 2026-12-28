@@ -11,6 +11,7 @@ reload) only after confirmation.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import inspect
 import json
 import logging
@@ -54,7 +55,7 @@ __all__ = [
 ]
 
 LLM_CONFIRM_KIND = "llm_action"
-DIFF_LIMIT = 8000
+CONFIRMATION_MESSAGE_LIMIT = 4096  # Telegram counts UTF-16 code units, not Python characters.
 HISTORY_LIMIT = 20
 
 CONFIG_TARGETS = {
@@ -63,6 +64,16 @@ CONFIG_TARGETS = {
     "rules": RULES_FILE,
     "jobs": JOBS_FILE,
 }
+
+
+def confirmation_message(summary: str) -> str:
+    """The exact text sent with the inline buttons; also used to check its size."""
+    return f"LLM запрашивает действие:\n{summary}\n\nПодтвердить?"
+
+
+def _documents_hash(documents: dict[str, str]) -> str:
+    canonical = json.dumps(documents, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class LlmConfirmationUnavailable(LlmError):
@@ -262,7 +273,10 @@ class LlmService:
         final = ""
 
         while True:
-            response = provider.chat(messages, TOOL_SCHEMAS)
+            # At most one synthesis turn after the tool budget is exhausted. A model
+            # that keeps requesting tools even without schemas cannot prolong the loop.
+            final_turn = executed >= max_calls
+            response = provider.chat(messages, None if final_turn else TOOL_SCHEMAS)
             if inspect.isawaitable(response):
                 response = await response
             if not isinstance(response, dict):
@@ -304,6 +318,9 @@ class LlmService:
                 if stop:
                     break
             if stop:
+                break
+            if final_turn:
+                final = "Достигнут лимит вызовов инструментов на один запрос."
                 break
 
         if not final:
@@ -448,8 +465,8 @@ class LlmService:
                 raise _ToolError("status должен быть строкой")
             return {"limit": limit, "def_type": def_type, "status": status}
         if name == "config_propose":
-            # filename/diff ride along in a stored confirmation's arguments; both are recomputed here.
-            _check_keys(args, {"target", "document", "filename", "diff"})
+            # Stored preview metadata is recomputed, never trusted from the model.
+            _check_keys(args, {"target", "document", "filename", "diff", "base_hash"})
             return self._validated_proposal(args.get("target"), args.get("document"))
         raise _ToolError(f"инструмент «{name}» недоступен")
 
@@ -462,11 +479,23 @@ class LlmService:
             raise _ToolError("target должен быть одним из policy/monitors/rules/jobs")
         normalized = self._coerce_document(document)
         try:
+            current = self._config_documents()
             self._loader.build_candidate({filename: normalized})
         except ConfigError as exc:
             raise _ToolError("; ".join(exc.errors)[:500]) from None
-        return {"target": key, "filename": filename, "document": normalized,
-                "diff": self._diff(filename, normalized)}
+        args = {"target": key, "filename": filename, "document": normalized,
+                "diff": self._diff(filename, current[filename], normalized),
+                "base_hash": _documents_hash(current)}
+        # Refuse the proposal rather than silently truncating a diff that the user
+        # needs to inspect in its entirety before approving a write.
+        message = confirmation_message(self._summary("config_propose", args))
+        if len(message.encode("utf-16-le")) // 2 > CONFIRMATION_MESSAGE_LIMIT:
+            raise _ToolError("diff слишком велик для полного показа в Telegram; "
+                             "предложите меньшее изменение конфигурации")
+        return args
+
+    def _config_documents(self) -> dict[str, str]:
+        return {filename: self._loader.document_text(filename) for filename in CONFIG_TARGETS.values()}
 
     @staticmethod
     def _coerce_document(document: Any) -> dict[str, Any]:
@@ -479,13 +508,14 @@ class LlmService:
             raise _ToolError("document должен быть объектом YAML-документа")
         return document
 
-    def _diff(self, filename: str, document: dict[str, Any]) -> str:
-        current = self._loader.document_text(filename)
+    @staticmethod
+    def _diff(filename: str, current: str, document: dict[str, Any]) -> str:
         proposed = yaml.safe_dump(document, allow_unicode=True, sort_keys=False, default_flow_style=False)
         lines = difflib.unified_diff(
-            current.splitlines(), proposed.splitlines(),
-            fromfile=f"{filename} (текущий)", tofile=f"{filename} (предложение)", lineterm="")
-        return "\n".join(lines)[:DIFF_LIMIT]
+            current.splitlines(keepends=True), proposed.splitlines(keepends=True),
+            fromfile=f"{filename} (текущий)", tofile=f"{filename} (предложение)")
+        return "".join(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+                       for line in lines).rstrip("\n")
 
     # --- execution ---------------------------------------------------------------
 
@@ -659,10 +689,18 @@ class LlmService:
         if decision != "approve":
             return "Ошибка: не понял кнопку.", False, None
 
+        stored_args = payload.get("arguments") or {}
         try:
-            normalized = self._validate(tool, payload.get("arguments") or {}, moment)
+            normalized = self._validate(tool, stored_args, moment)
         except _ToolError as exc:
             return deny(redact_text(str(exc))[:200], f"Ошибка: {exc}.")
+        if tool == "config_propose" and (
+            stored_args.get("base_hash") != normalized["base_hash"]
+            or stored_args.get("diff") != normalized["diff"]
+        ):
+            # Legacy confirmations without a fingerprint also fail closed.
+            return deny("config_changed", "Ошибка: конфигурация изменилась или подтверждение устарело. "
+                        "Создайте новое предложение.")
         if not self._confirmations.claim(confirmation_id, APPROVED, now=moment):
             return "Ошибка: подтверждение уже обработано или истекло.", False, None
 
@@ -709,6 +747,10 @@ class LlmService:
             try:
                 if self._apply_document is None:
                     raise LlmError("применение конфигурации недоступно в этом демоне")
+                # The post-commit task can start after another request has changed
+                # the configuration. Check again immediately before the synchronous write.
+                if _documents_hash(self._config_documents()) != args["base_hash"]:
+                    raise ConfigError(["конфигурация изменилась; создайте новое предложение"])
                 self._apply_document(args["filename"], args["document"])
             except ConfigError as exc:
                 error = "; ".join(exc.errors)

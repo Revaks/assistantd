@@ -161,8 +161,10 @@ class ConfigLoader:
         """The current text of one configuration file (for diffs); empty when the file is absent."""
         try:
             return (self._config_dir / filename).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        except FileNotFoundError:
             return ""
+        except (OSError, UnicodeDecodeError) as exc:
+            raise ConfigError([f"{filename}: could not be read ({type(exc).__name__})"]) from None
 
 
 class _StrictLoader(yaml.SafeLoader):
