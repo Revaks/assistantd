@@ -220,7 +220,13 @@ async def test_http_check_matches_status_and_keeps_latency():
 
 
 async def test_tcp_check_refused_and_open(monkeypatch):
-    server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+    # Server.wait_closed() waits for accepted connections on Python 3.12.
+    # Close the server side too, instead of just dropping the writer reference.
+    async def accept(reader, writer):
+        writer.close()
+        await writer.wait_closed()
+
+    server = await asyncio.start_server(accept, "127.0.0.1", 0)
     port = server.sockets[0].getsockname()[1]
     try:
         monitor = mon(type="tcp_check", params={"host": "127.0.0.1", "port": port})

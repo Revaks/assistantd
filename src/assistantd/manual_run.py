@@ -144,12 +144,24 @@ async def stop_units(units: Sequence[str]) -> None:
         await _stop_unit(unit)
 
 
+async def _wait_main_exit(proc: asyncio.subprocess.Process, timeout: float) -> None:
+    """Wait for the main PID, not for EOF from pipes inherited by descendants.
+
+    On Python 3.12 Process.wait() can stay pending until all pipe transports
+    close, even after the subprocess has exited. The returncode is updated
+    by asyncio's child watcher independently of the pipes.
+    """
+    async with asyncio.timeout(timeout):
+        while proc.returncode is None:
+            await asyncio.sleep(0.01)
+
+
 async def _terminate(proc: asyncio.subprocess.Process, pgid: int, unit: str | None) -> None:
     if unit is not None:
         await _stop_unit(unit)       # the unit lives in the user manager, not in our process group
     _kill_group(pgid)
     try:
-        await asyncio.wait_for(proc.wait(), timeout=STOP_TIMEOUT)
+        await _wait_main_exit(proc, STOP_TIMEOUT)
     except TimeoutError:
         pass
 
@@ -196,7 +208,7 @@ async def execute_command(
     timed_out = False
     try:
         try:
-            await asyncio.wait_for(proc.wait(), timeout=timeout_seconds + grace_seconds)
+            await _wait_main_exit(proc, timeout_seconds + grace_seconds)
         except TimeoutError:
             timed_out = True
             await _terminate(proc, pgid, unit)
