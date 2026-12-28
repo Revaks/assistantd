@@ -265,7 +265,9 @@ printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/.config/assistantd/secre
 Не используйте shell tracing, URL query с токеном, `curl -v` или логирование
 заголовков. API использует TCP peer для CIDR, не X-Forwarded-For; 401 при
 неверном токене, 403 за пределами CIDR, 429 при лимите неудачных auth,
-413 при Python HTTP body больше 1 MiB. Web demo API имеет отдельные лимиты.
+413 при Python HTTP body больше 1 MiB. RPC дополнительно ограничивает
+вложенность JSON до 128 уровней, ответ -32700 при превышении.
+Web demo API имеет отдельные лимиты.
 
 Для доступа с доверенных устройств, вошедших в тот же tailnet, установите и
 авторизуйте Tailscale, ограничьте доступ к узлу/HTTPS-порту правилами tailnet,

@@ -198,3 +198,19 @@ async def test_a_result_that_is_not_json_is_an_internal_error_too(caplog, result
         answer = json.loads(await d.handle_line('{"jsonrpc":"2.0","id":1,"method":"when"}'))
     assert answer["error"] == {"code": JSONRPC_INTERNAL_ERROR, "message": "Internal error"}
     assert "returned a value that is not JSON" in caplog.text
+
+
+async def test_rpc_depth_limit_is_independent_of_json_implementation():
+    from assistantd.rpc import MAX_JSON_DEPTH
+
+    d = RpcDispatcher()
+    received = []
+    d.register("echo", lambda params: received.append(params) or "ok")
+    nested = "[" * MAX_JSON_DEPTH + "0" + "]" * MAX_JSON_DEPTH
+    raw = '{"jsonrpc":"2.0","id":1,"method":"echo","params":{"nested":' + nested + '}}'
+    answer = json.loads(await d.handle_line(raw.encode()))
+    assert answer["error"]["code"] == JSONRPC_PARSE_ERROR and received == []
+    # Brackets and escaped quotes inside text do not consume nesting depth.
+    ordinary = '[' * 1000 + '\\"' + '}' * 1000
+    result = json.loads(await d.handle_line(request(params={"text": ordinary}).encode()))
+    assert result["result"] == "ok" and received == [{"text": ordinary}]

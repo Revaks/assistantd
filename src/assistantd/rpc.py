@@ -20,9 +20,39 @@ APP_ERR_INVALID_STATE = -32002
 APP_ERR_CONFIG = -32003
 
 INTERNAL_ERROR_MESSAGE = "Internal error"
-# json.JSONDecodeError and UnicodeDecodeError are ValueErrors; nesting too deep ends in RecursionError.
+# json.JSONDecodeError and UnicodeDecodeError are ValueErrors. Keep RecursionError as
+# a guard for Python versions with a recursive parser.
+MAX_JSON_DEPTH = 128
 _PARSE_ERRORS = (ValueError, RecursionError)
 _SCALARS = (str, int, float)
+
+
+def _bounded_json(raw: bytes | str) -> Any:
+    """Reject excessive nesting before decoding, independent of Python's JSON parser.
+
+    Both RPC transports use UTF-8. Quoted and escaped brackets are ordinary
+    string content, not structure. json.loads still validates the JSON syntax.
+    """
+    text = raw.decode("utf-8-sig") if isinstance(raw, bytes) else raw
+    depth = 0
+    in_string = escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("JSON nesting limit exceeded")
+        elif char in "]}":
+            depth -= 1
+    return json.loads(text)
 
 
 class RpcError(Exception):
@@ -111,7 +141,7 @@ class RpcDispatcher:
         """One request object in, one response object out, both as a single UTF-8 line."""
         request_id = None
         try:
-            request = json.loads(raw)
+            request = _bounded_json(raw)
         except _PARSE_ERRORS:
             return _line(None, error=_error(JSONRPC_PARSE_ERROR, "Parse error"))
         if isinstance(request, dict):
