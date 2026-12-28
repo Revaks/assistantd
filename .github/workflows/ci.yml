@@ -19,7 +19,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e '.[dev]'
-      - run: python -m pytest -q
+      # Bound a stuck test and retain its name in the CI log.
+      - run: timeout --kill-after=10s 180s python -m pytest -vv
   web:
     runs-on: ubuntu-latest
     timeout-minutes: 15

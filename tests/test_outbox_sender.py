@@ -363,3 +363,52 @@ async def test_a_transport_that_swallows_the_cancellation_does_not_mark_the_mess
     with pytest.raises(asyncio.CancelledError):
         await task
     assert repo.get(mid).status == "pending"                # it never left: not 'sent'
+
+
+async def test_transport_ignoring_first_cancellation_cannot_trap_delivery(tmp_path):
+    entered = asyncio.Event()
+    finished = asyncio.Event()
+
+    class Stubborn:
+        async def send(self, payload):
+            entered.set()
+            try:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await asyncio.Event().wait()
+            finally:
+                finished.set()
+
+    r = built(tmp_path, {"telegram": Stubborn()}, send_timeout=.02)
+    mid = r.repo.enqueue(channel="telegram", payload={"text": "x"}, now=T0)
+    async with asyncio.timeout(2):
+        assert await r.sender.process_due(T0) == 1
+        await finished.wait()
+    assert r.repo.get(mid).status == "pending"
+    assert r.repo.get(mid).attempts == 1
+
+    # Cancel before the timeout: leave the row pending and don't count an attempt.
+    entered.clear()
+    finished.clear()
+    r2 = built(tmp_path / "abort", {"telegram": Stubborn()}, send_timeout=30)
+    mid2 = r2.repo.enqueue(channel="telegram", payload={"text": "y"}, now=T0)
+    task = asyncio.create_task(r2.sender.process_due(T0))
+    async with asyncio.timeout(2):
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await finished.wait()
+    assert r2.repo.get(mid2).status == "pending" and r2.repo.get(mid2).attempts == 0
+
+
+async def test_unexpected_transport_cancellation_is_retried(tmp_path):
+    class Cancelling:
+        async def send(self, payload):
+            raise asyncio.CancelledError
+
+    r = built(tmp_path, {"telegram": Cancelling()})
+    mid = r.repo.enqueue(channel="telegram", payload={"text": "x"}, now=T0)
+    assert await r.sender.process_due(T0) == 1
+    assert r.repo.get(mid).status == "pending" and r.repo.get(mid).attempts == 1

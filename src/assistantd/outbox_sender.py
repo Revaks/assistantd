@@ -99,8 +99,10 @@ class OutboxSender(DueHandler):
                        for channel in (*CHANNELS, None)]
         try:
             async with asyncio.TaskGroup() as group:
-                for loop in self._loops:
-                    group.create_task(loop.run())
+                tasks = [group.create_task(loop.run()) for loop in self._loops]
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                if not self._stopped:
+                    raise RuntimeError("outbox channel worker stopped unexpectedly")
         finally:
             self._loops = []
 
@@ -128,6 +130,32 @@ class OutboxSender(DueHandler):
             handled += 1
         return handled
 
+    async def _send_bounded(self, transport: OutboxTransport, payload: dict) -> None:
+        """Bound the caller even on Python versions where wait_for waits for cancellation.
+
+        A transport that ignores cancellation must not trap the scheduler or
+        shutdown. Keep the delivery task separate and give it a short cleanup
+        grace; a second cancellation handles transports that ignore the first.
+        """
+        task = asyncio.create_task(transport.send(payload))
+        # Also retrieve exceptions if an uncooperative transport finishes later.
+        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        try:
+            done, _ = await asyncio.wait({task}, timeout=self._send_timeout)
+            if not done:
+                raise TimeoutError
+            if task.cancelled():
+                raise DeliveryError("transport cancelled unexpectedly")
+            task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await asyncio.wait({task}, timeout=0.1)
+                finally:
+                    if not task.done():
+                        task.cancel()
+
     async def _deliver(self, message: OutboxMessage, now: datetime) -> None:
         transport = self._transports.get(message.channel)
         if transport is None:
@@ -138,7 +166,7 @@ class OutboxSender(DueHandler):
             if self._fault_checker is not None and self._fault_checker(message.channel):
                 raise DeliveryError("fault injection (system.fault)")
             # No transport may hold the loop, and with it the scheduler, for longer than this.
-            await asyncio.wait_for(transport.send(message.payload), timeout=self._send_timeout)
+            await self._send_bounded(transport, message.payload)
         except DeliveryError as exc:
             error, retryable, retry_after = redact_text(str(exc)), exc.retryable, exc.retry_after
             log.warning(attempt, message.id, message.channel, message.attempts + 1, self._max_attempts, error)
