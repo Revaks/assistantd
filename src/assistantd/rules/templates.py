@@ -9,6 +9,9 @@ from typing import Any
 
 from ..config.rules import EVENT_FIELDS, STEP_FIELDS, RuleConfig, RuleStep, step_name
 
+# Job chains (spec §5.5) see a different event: the job, its trigger and the scheduled moment.
+JOB_EVENT_FIELDS = ("job_id", "trigger", "scheduled_for")
+
 
 class TemplateError(ValueError):
     """A template is malformed, names something unknown, or lacks a value at run time."""
@@ -21,7 +24,7 @@ class TemplateField:
     field: str
 
 
-def parse_template(text: str) -> list[TemplateField]:
+def parse_template(text: str, *, event_fields: tuple[str, ...] = EVENT_FIELDS) -> list[TemplateField]:
     """Parse `{root...}` references; only the roots event/definition/steps are allowed."""
     formatter = string.Formatter()
     fields: list[TemplateField] = []
@@ -39,7 +42,7 @@ def parse_template(text: str) -> list[TemplateField]:
         parts = field_name.split(".")
         root = parts[0]
         if root == "event":
-            if len(parts) != 2 or parts[1] not in EVENT_FIELDS:
+            if len(parts) != 2 or parts[1] not in event_fields:
                 raise TemplateError(f"unknown event field in template: {field_name}")
             fields.append(TemplateField("event", None, parts[1]))
         elif root == "definition":
@@ -55,31 +58,45 @@ def parse_template(text: str) -> list[TemplateField]:
     return fields
 
 
-def validate_template(text: str, *, previous_steps: set[str]) -> None:
-    for item in parse_template(text):
+def validate_template(
+    text: str, *, previous_steps: set[str], event_fields: tuple[str, ...] = EVENT_FIELDS,
+) -> None:
+    for item in parse_template(text, event_fields=event_fields):
         if item.root == "steps" and item.name not in previous_steps:
             raise TemplateError(f"step '{item.name}' is not an earlier step")
 
 
-def rule_template_errors(rule: RuleConfig) -> list[tuple[str, str]]:
-    """All template errors of a rule as (field path under the rule, message)."""
+def steps_template_errors(
+    steps: Any, *, event_fields: tuple[str, ...] = EVENT_FIELDS,
+) -> list[tuple[str, str]]:
+    """All template errors of a step chain as (field path under the chain, message)."""
     errors: list[tuple[str, str]] = []
     previous: set[str] = set()
-    for index, step in enumerate(rule.steps):
+    for index, step in enumerate(steps):
         name = step_name(step, index)
         if step.tool == "notify":
             try:
-                validate_template(step.args.text, previous_steps=previous)
+                validate_template(step.args.text, previous_steps=previous, event_fields=event_fields)
             except TemplateError as exc:
                 errors.append((f"steps.{index}.args.text", str(exc)))
         elif step.tool == "run_script":
             for arg_index, argument in enumerate(step.args.args):
                 try:
-                    validate_template(argument, previous_steps=previous)
+                    validate_template(argument, previous_steps=previous, event_fields=event_fields)
                 except TemplateError as exc:
                     errors.append((f"steps.{index}.args.args.{arg_index}", str(exc)))
         previous.add(name)
     return errors
+
+
+def rule_template_errors(rule: RuleConfig) -> list[tuple[str, str]]:
+    """All template errors of a rule as (field path under the rule, message)."""
+    return steps_template_errors(rule.steps)
+
+
+def job_template_errors(job: Any) -> list[tuple[str, str]]:
+    """All template errors of a job (its event fields are the job's, spec §5.5)."""
+    return steps_template_errors(job.steps, event_fields=JOB_EVENT_FIELDS)
 
 
 class _Lookup(dict):
@@ -110,8 +127,9 @@ class _Fields:
 
 def render_template(
     text: str, *, event: dict[str, Any], definition: dict[str, Any], steps: dict[str, dict[str, Any]],
+    event_fields: tuple[str, ...] = EVENT_FIELDS,
 ) -> str:
-    parse_template(text)                           # never render an unvalidated format string
+    parse_template(text, event_fields=event_fields)   # never render an unvalidated format string
     context = _Lookup(event=_Fields(event), definition=_Fields(definition), steps=_Fields(steps))
     try:
         return text.format_map(context)
@@ -136,15 +154,18 @@ def raw_step_args(step: RuleStep) -> dict[str, Any]:
 
 def render_step_args(
     step: RuleStep, *, event: dict[str, Any], definition: dict[str, Any], steps: dict[str, dict[str, Any]],
+    event_fields: tuple[str, ...] = EVENT_FIELDS,
 ) -> dict[str, Any]:
     if step.tool == "notify":
         return {
-            "text": render_template(step.args.text, event=event, definition=definition, steps=steps),
+            "text": render_template(step.args.text, event=event, definition=definition, steps=steps,
+                                   event_fields=event_fields),
             "severity": step.args.severity,
             "channels": list(step.args.channels) if step.args.channels is not None else None,
         }
     if step.tool == "run_script":
-        args = [render_template(arg, event=event, definition=definition, steps=steps)
+        args = [render_template(arg, event=event, definition=definition, steps=steps,
+                                event_fields=event_fields)
                 for arg in step.args.args]
         for arg in args:
             if len(arg) > 4096:

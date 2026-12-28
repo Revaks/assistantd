@@ -18,6 +18,8 @@ from ..manual_run import (
     format_outcome,
     split_run_arguments,
 )
+from ..jobs.service import JobDisabledError, JobNotFoundError, JobOverlapError, JobService
+from ..llm.service import LlmError, LlmService, LlmUnavailableError
 from ..reminders import InvalidReminderStateError, ReminderNotFoundError, Reminder, ReminderService
 from ..rules.engine import RuleEngine
 from ..store.confirmations import APPROVED, DENIED, EXPIRED, Confirmation, ConfirmationRepo
@@ -138,6 +140,8 @@ def _confirmation_args(confirmation: Confirmation) -> dict[str, Any]:
     """Аргументы подтверждения для аудита: команда/аргументы/имя — с редакцией секретов."""
     if confirmation.kind == KIND_SHELL:
         return {"command": _audit_safe(str(confirmation.payload.get("command", "")))}
+    if confirmation.kind == KIND_JOB:
+        return {"job": _audit_safe(confirmation.def_id)}
     raw_args = confirmation.payload.get("args", [])
     args = [_audit_safe(str(item)) for item in raw_args] if isinstance(raw_args, list) else []
     return {"script": _audit_safe(confirmation.def_id), "args": args}
@@ -235,6 +239,8 @@ class TelegramCommandHandler:
         audit: AuditLogger | None = None,
         monitors_provider: Callable[[], list[dict[str, Any]]] | None = None,
         rules: RuleEngine | None = None,
+        jobs: JobService | None = None,
+        llm: LlmService | None = None,
     ) -> None:
         if manual is not None and (confirmations is None or audit is None):
             raise ValueError("manual control needs confirmations and audit")
@@ -252,6 +258,8 @@ class TelegramCommandHandler:
         self._audit = audit
         self._monitors_provider = monitors_provider
         self._rules = rules
+        self._jobs = jobs
+        self._llm = llm
         self._tasks: set[asyncio.Task[None]] = set()
 
     async def handle_update(
@@ -349,7 +357,40 @@ class TelegramCommandHandler:
             return self._manual_run(command.text, now, user_id, chat_id)
         if command.kind == "sh":
             return self._manual_shell(command.text, now, user_id, chat_id)
+        if command.kind == "unknown":
+            free_text = (text or "").strip()
+            if free_text and not free_text.startswith("/"):
+                return self._llm_reaction(free_text, user_id, chat_id)
         return _Reaction(USAGE, False)                  # /help, and everything that is not a command
+
+    def _llm_reaction(self, free_text: str, user_id: int, chat_id: int) -> _Reaction:
+        """Free text goes to the LLM (stage 5) when it is switched on; slash commands never do."""
+        if self._llm is None or not self._llm.is_enabled():
+            return _Reaction(USAGE, False)
+        return _Reaction("", False, post=self._llm_post(free_text, user_id, chat_id))
+
+    def _llm_post(self, free_text: str, user_id: int, chat_id: int) -> Callable[[], Awaitable[None]]:
+        async def run() -> None:
+            assert self._llm is not None
+            try:
+                result = await self._llm.ask(
+                    free_text, origin="telegram", actor_id=str(user_id), chat_id=chat_id, user_id=user_id)
+                reply = result.text
+                if result.pending_confirmation_id is not None:
+                    reply += "\n\nПодтвердите действие кнопкой в сообщении выше."
+            except LlmUnavailableError as exc:
+                reply = f"Ошибка: {exc}." if not str(exc).endswith(".") else f"Ошибка: {exc}"
+            except LlmError:
+                reply = "Ошибка: LLM временно недоступен, попробуйте позже."
+            except Exception:
+                log.exception("telegram: свободный текст не обработан LLM")
+                reply = "Ошибка: не удалось обработать запрос."
+            with self._db.transaction():
+                self._outbox.enqueue(channel=CHANNEL, payload={"text": reply[:4096], "chat_id": chat_id},
+                                     now=self._now())
+            self._on_outbox()
+
+        return run
 
     def _create(self, command: ParsedCommand, now: datetime) -> tuple[str, bool]:
         try:
@@ -397,6 +438,16 @@ class TelegramCommandHandler:
             reply, wake = self._rules.confirm_decision(
                 confirmation_id, "approve" if parts[2] == "approve" else "deny", user_id=user_id, now=now)
             return _Reaction(reply, wake)
+        if len(parts) == 3 and parts[0] == "llm" and parts[1] in ("approve", "deny"):
+            try:
+                confirmation_id = int(parts[2])
+            except ValueError:
+                return _Reaction(UNKNOWN_BUTTON, False)
+            if self._llm is None:
+                return _Reaction(UNKNOWN_BUTTON, False)
+            reply, wake, post = self._llm.confirm_decision(
+                confirmation_id, parts[1], user_id=user_id, chat_id=chat_id, now=now)
+            return _Reaction(reply, wake, post=post)
         if len(parts) == 3 and parts[0] == "manual" and parts[1] in ("approve", "deny"):
             try:
                 confirmation_id = int(parts[2])
@@ -435,6 +486,9 @@ class TelegramCommandHandler:
             return _Reaction("Ошибка: включён dry_run — ручные команды не исполняются.", False)
         prepared, error = self._manual.script_command(name, args)
         if prepared is None:
+            # Скрипт с таким именем не найден: ищем job (этап 4), скрипты имеют приоритет.
+            if self._jobs is not None and self._jobs.get_job(name) is not None:
+                return self._manual_job(name, args, now, user_id, chat_id)
             self._audit_manual("manual.run_script", user_id, name, "error", detail=error or "unknown",
                                args=audit_args)
             return _Reaction(f"Ошибка: {error}.", False)
@@ -442,6 +496,78 @@ class TelegramCommandHandler:
             prepared, now, user_id, chat_id, action="manual.run_script", audit_args=audit_args,
             kind=KIND_SCRIPT, def_id=name,
             payload={"script": name, "args": list(args), "chat_id": chat_id, "unit": prepared.unit})
+
+    def _manual_job(self, name: str, args: tuple[str, ...], now: datetime, user_id: int, chat_id: int) -> _Reaction:
+        """`/run <job>`: executor, not systemd-run; confirmation per telegram.manual.confirm (spec §5.5, §10.2)."""
+        assert self._jobs is not None and self._manual is not None
+        job_audit_args = {"job": _audit_safe(name)}
+        if args:
+            self._audit_manual("manual.run_job", user_id, name, "error", detail="job takes no arguments",
+                               args={**job_audit_args, "args": [_audit_safe(arg) for arg in args]})
+            return _Reaction("Ошибка: job не принимает аргументы.", False)
+        if self._manual.dry_run():
+            self._audit_manual("manual.run_job", user_id, name, "denied", detail="dry_run", args=job_audit_args)
+            return _Reaction("Ошибка: включён dry_run — ручные команды не исполняются.", False)
+        job = self._jobs.get_job(name)
+        if job is not None and not job.enabled:
+            self._audit_manual("manual.run_job", user_id, name, "denied", detail="disabled", args=job_audit_args)
+            return _Reaction(f"Ошибка: job «{name}» отключён в конфигурации.", False)
+        if not self._manual.confirm_required():
+            try:
+                run_id = self._jobs.run_manually(name, actor="user", actor_id=str(user_id))
+            except JobOverlapError as exc:
+                self._audit_manual("manual.run_job", user_id, name, "denied", detail="busy", args=job_audit_args)
+                return _Reaction(f"Ошибка: {exc}.", False)
+            except (JobNotFoundError, JobDisabledError) as exc:
+                self._audit_manual("manual.run_job", user_id, name, "denied", detail="unavailable",
+                                   args=job_audit_args)
+                return _Reaction(f"Ошибка: {exc}.", False)
+            self._audit_manual("manual.run_job", user_id, name, "requested", detail=f"run {run_id}",
+                               args=job_audit_args)
+            return _Reaction(f"⏳ Job «{name}» запущен (run {run_id}).", True,
+                             post=self._job_summary_post(run_id, name, chat_id))
+        if self._confirmations is None:
+            return _Reaction(NO_MANUAL, False)
+        if self._confirmations.count_pending_for_user(user_id) >= MAX_MANUAL_PENDING:
+            self._audit_manual("manual.run_job", user_id, name, "denied", detail="too_many_pending",
+                               args=job_audit_args)
+            return _Reaction(f"Ошибка: слишком много ожидающих подтверждений (не больше {MAX_MANUAL_PENDING}).", False)
+        expires_at = now + self._manual.confirmation_timeout()
+        confirmation_id = self._confirmations.create(
+            kind=KIND_JOB, def_type="manual", def_id=name,
+            payload={"job": name, "chat_id": chat_id}, channel=CHANNEL,
+            user_id=user_id, created_at=now, expires_at=expires_at)
+        self._audit_manual("manual.run_job", user_id, name, "requested",
+                           detail=f"confirmation {confirmation_id}", args=job_audit_args)
+        keyboard = [[{"text": BUTTON_RUN, "callback_data": f"manual:approve:{confirmation_id}"},
+                     {"text": BUTTON_CANCEL, "callback_data": f"manual:deny:{confirmation_id}"}]]
+        return _Reaction(f"Подтвердите запуск job:\n/run {name}\n\nЗапустить?", False, keyboard=keyboard)
+
+    def _job_summary_post(self, run_id: str, job_id: str, chat_id: int) -> Callable[[], Awaitable[None]]:
+        """Wait out a manual job run in the executor and report its status summary to the chat."""
+        async def run() -> None:
+            if self._jobs is None:
+                return
+            try:
+                timeout = self._jobs.run_timeout_seconds(job_id)
+            except Exception:
+                timeout = 600.0
+            finished = await self._jobs.wait_run(run_id, timeout=timeout)
+            if finished is None:
+                text = f"❌ Job «{job_id}»: запуск {run_id} не найден."
+            elif finished.status == "succeeded":
+                text = f"✅ Job «{job_id}» выполнен (run {run_id})."
+            elif finished.status in ("queued", "running"):
+                text = f"⏳ Job «{job_id}» всё ещё выполняется (run {run_id})."
+            else:
+                text = f"❌ Job «{job_id}» завершился: {finished.status}" + (
+                    f" ({finished.error})" if finished.error else "") + f" (run {run_id})."
+            with self._db.transaction():
+                self._outbox.enqueue(channel=CHANNEL, payload={"text": text, "chat_id": chat_id},
+                                     now=self._now())
+            self._on_outbox()
+
+        return run
 
     def _manual_shell(self, rest: str, now: datetime, user_id: int, chat_id: int) -> _Reaction:
         if not self._manual_ready():
@@ -552,6 +678,23 @@ class TelegramCommandHandler:
                 self._audit_manual(action, user_id, confirmation.def_id, "denied", detail="dry_run",
                                    args=audit_args)
             return _Reaction("Ошибка: включён dry_run — ручные команды не исполняются.", False)
+        if confirmation.kind == KIND_JOB:
+            # Job идёт через executor (§5.5): claim → run в очереди → подтверждение закроет executor.
+            if self._jobs is None or not self._confirmations.claim(confirmation_id, APPROVED, now=now):
+                return _Reaction("Ошибка: подтверждение уже обработано или истекло.", False)
+            try:
+                run_id = self._jobs.run_manually(
+                    confirmation.def_id, actor="user", actor_id=str(user_id),
+                    confirmation_id=confirmation_id)
+            except (JobNotFoundError, JobDisabledError, JobOverlapError) as exc:
+                self._confirmations.reject_approved(confirmation_id, now=now)
+                self._audit_manual(action, user_id, confirmation.def_id, "denied",
+                                   detail=_audit_safe(str(exc))[:200], args=audit_args)
+                return _Reaction(f"Ошибка: {exc}.", False)
+            self._audit_manual(action, user_id, confirmation.def_id, "requested",
+                               detail=f"run {run_id}", args=audit_args)
+            return _Reaction(f"▶️ Job «{confirmation.def_id}» запущен (run {run_id}).", True,
+                             post=self._job_summary_post(run_id, confirmation.def_id, chat_id))
         prepared, error = self._prepare_from_confirmation(confirmation)
         if prepared is None:
             if self._confirmations.claim(confirmation_id, DENIED, now=now):
@@ -631,6 +774,8 @@ class TelegramCommandHandler:
             expire_overdue_confirmations(confirmations=self._confirmations, audit=self._audit, now=now)
         if self._rules is not None:
             self._rules.expire_confirmations(now)
+        if self._llm is not None:
+            self._llm.expire_overdue(now)
 
     def _listing(self) -> str:
         active = [reminder for status in ("pending", "notified") for reminder in self._reminders.list(status)]

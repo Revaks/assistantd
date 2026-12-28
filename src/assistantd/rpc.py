@@ -70,6 +70,10 @@ class RpcDispatcher:
     def __init__(self) -> None:
         self._handlers: dict[str, Callable[[dict], Any]] = {}
 
+    def methods(self) -> list[str]:
+        """Registered method names in registration order (for `system.methods`)."""
+        return list(self._handlers)
+
     def register(self, method: str, handler: Callable[[dict], Any]) -> None:
         """Add the handler of one method: sync or async, taking the params object.
 

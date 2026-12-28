@@ -138,6 +138,70 @@ class FakeDaemon {
         };
       case "config.reload":
         return { result: { reloaded: true, config_hash: "newhash" } };
+      case "outbox.list":
+        return {
+          result: [
+            {
+              id: 7,
+              channel: "telegram",
+              payload: { text: "привет" },
+              dedup_key: null,
+              status: "pending",
+              attempts: 1,
+              next_attempt_at: "2026-12-24T12:00:00.000Z",
+              last_error: null,
+              created_at: "2026-12-24T11:00:00.000Z",
+              sent_at: null,
+            },
+          ],
+        };
+      case "outbox.retry":
+        return {
+          result: {
+            id: params.id,
+            channel: "telegram",
+            payload: { text: "привет" },
+            dedup_key: null,
+            status: "pending",
+            attempts: 0,
+            next_attempt_at: "2026-12-24T12:00:00.000Z",
+            last_error: null,
+            created_at: "2026-12-24T11:00:00.000Z",
+            sent_at: null,
+          },
+        };
+      case "audit.list":
+      case "audit.tail":
+        return {
+          result: [
+            {
+              id: 5,
+              ts: "2026-12-24T11:00:00.000Z",
+              actor: "user",
+              actor_id: "user",
+              action: "reminders.create",
+              target: "1",
+              args: {},
+              result: "ok",
+              detail: null,
+              run_id: null,
+            },
+          ],
+        };
+      case "config.get":
+        return { result: { policy: { desktop: { enabled: true } }, hash: "abc", config_hash: "abc", error: null, defaults: {} } };
+      case "config.apply":
+        return { result: { ok: true, reloaded: true, hash: "newhash", config_hash: "newhash", policy: params.policy } };
+      case "system.api_token":
+        return { result: { token: "tok", source: "secrets/api_token", note: "память вкладки" } };
+      case "system.methods":
+        return { result: ["system.status", "outbox.list"] };
+      case "system.fault":
+        return { result: { channel: params.channel, enabled: params.enabled, faults: { desktop: false, telegram: true } } };
+      case "system.simulate":
+        return { result: { created: [1, 2], fired: 2, misfired: 2 } };
+      case "housekeeping.run":
+        return { result: { events: 0, runs: 0, audit: 0 } };
       default:
         return { error: { code: -32601, message: `Method not found: ${method}` } };
     }
@@ -292,11 +356,44 @@ describe("daemon mode over HTTP JSON-RPC", () => {
   });
 
   it("a method Python does not have is refused with -32601 and never reaches the daemon", async () => {
-    const res = single((await panelCall("outbox.list", { status: "all", limit: 60 })).body);
+    const res = single((await panelCall("events.list", { limit: 60 })).body);
     expect(res.error?.code).toBe(RPC_CODES.METHOD_NOT_FOUND);
-    expect(res.error?.message).toContain("outbox.list");
+    expect(res.error?.message).toContain("events.list");
     expect(res.error?.message).toContain("не поддерживается");
     expect(daemon.calls).toHaveLength(0);
+  });
+
+  it("outbox.list and audit.list reach the daemon and adapt to the panel shapes", async () => {
+    const outbox = single((await panelCall("outbox.list", { status: "all", limit: 60 })).body);
+    expect(outbox.result).toEqual([
+      expect.objectContaining({
+        id: 7,
+        channel: "telegram",
+        payload: { text: "привет", severity: "info" },
+        dedupKey: null,
+        status: "pending",
+        attempts: 1,
+        nextAttemptAt: "2026-12-24T12:00:00.000Z",
+        lastError: null,
+        sentAt: null,
+      }),
+    ]);
+    const audit = single((await panelCall("audit.list", { limit: 80 })).body);
+    expect(audit.result).toEqual([
+      expect.objectContaining({ id: 5, actor: "user", actorId: "user", action: "reminders.create", reminderId: 1 }),
+    ]);
+    expect(daemon.calls.map((c) => c.method)).toEqual(["outbox.list", "audit.list"]);
+  });
+
+  it("config.apply, system.api_token and system.methods are daemon methods now", async () => {
+    const applied = single((await panelCall("config.apply", { policy: { desktop: { enabled: false } } })).body);
+    expect(applied.result).toEqual(
+      expect.objectContaining({ hash: "newhash", reloaded: true, policy: { desktop: { enabled: false } } }),
+    );
+    const token = single((await panelCall("system.api_token")).body);
+    expect(token.result).toEqual(expect.objectContaining({ token: "tok" }));
+    const methods = single((await panelCall("system.methods")).body);
+    expect(methods.result).toContain("outbox.list");
   });
 
   it("keeps the daemon's JSON-RPC error code and message", async () => {
@@ -466,7 +563,7 @@ describe("daemon mode over HTTP JSON-RPC", () => {
   });
 
   it("all stand methods Python does not have are refused without asking the daemon", async () => {
-    for (const method of ["config.apply", "system.api_token", "system.shutdown", "system.methods", "outbox.retry"]) {
+    for (const method of ["system.shutdown", "system.probe", "events.list"]) {
       const res = single((await panelCall(method, {})).body);
       expect(res.error?.code).toBe(RPC_CODES.METHOD_NOT_FOUND);
       expect(res.error?.message).toContain(method);

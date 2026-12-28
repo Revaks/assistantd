@@ -98,11 +98,32 @@ class OutboxRepo:
             (attempts, error, message_id),
         )
 
+    def list(self, *, status: str | None = None, limit: int = 50) -> list[OutboxMessage]:
+        sql = "SELECT * FROM outbox"
+        params: list = []
+        if status is not None:
+            sql += " WHERE status = ?"
+            params.append(status)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        return [_message(row) for row in self._db.conn.execute(sql, params)]
+
+    def retry(self, message_id: int, *, now: datetime) -> OutboxMessage | None:
+        """Manual retry (panel): a pending/dead row becomes pending again, attempts reset."""
+        row = self._db.conn.execute(
+            "UPDATE outbox SET status = 'pending', attempts = 0, next_attempt_at = ?, last_error = NULL "
+            "WHERE id = ? AND status IN ('pending', 'dead') RETURNING *",
+            (format_utc(now), message_id)).fetchone()
+        return None if row is None else _message(row)
+
     def count_pending(self) -> int:
         return self._count("pending")
 
     def count_dead(self) -> int:
         return self._count("dead")
+
+    def count_sent(self) -> int:
+        return self._count("sent")
 
     def prune_sent(self, *, before: datetime) -> int:
         cursor = self._db.conn.execute(

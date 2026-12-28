@@ -1,5 +1,7 @@
 """Audit log: each recorded action leaves one row, with secret-looking arguments redacted."""
 
+from __future__ import annotations
+
 import json
 import re
 from collections.abc import Callable
@@ -112,10 +114,41 @@ class AuditLogger:
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (format_utc(self._now()), actor, actor_id, action, target, redacted, result, detail, run_id))
 
+    def list(
+        self, *, limit: int = 50, action: str | None = None, actor: str | None = None,
+        search: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Newest-first audit rows with optional exact action/actor and substring search."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if action:
+            clauses.append("action = ?")
+            params.append(action)
+        if actor:
+            clauses.append("actor = ?")
+            params.append(actor)
+        if search:
+            term = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            clauses.append(
+                "lower(action || ' ' || coalesce(target, '') || ' ' || coalesce(detail, '') "
+                "|| ' ' || coalesce(actor_id, '')) LIKE ? ESCAPE '\\'")
+            params.append(f"%{term.lower()}%")
+        sql = "SELECT * FROM audit_log"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(limit)
+        rows = self._db.conn.execute(sql, params).fetchall()
+        return self._rows(rows)
+
     def tail(self, limit: int = 50) -> list[dict[str, Any]]:
         """The newest `limit` audit rows, newest first, as JSON-ready objects."""
         rows = self._db.conn.execute(
             "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return self._rows(rows)
+
+    @staticmethod
+    def _rows(rows: list) -> list[dict[str, Any]]:
         return [
             {
                 "id": row["id"], "ts": row["ts"], "actor": row["actor"], "actor_id": row["actor_id"],

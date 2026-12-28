@@ -16,6 +16,7 @@ from typing import Any
 from ..audit import AuditLogger, redact_details, redact_text
 from ..config.loader import ConfigSnapshot
 from ..config.models import PolicyConfig
+from ..config.jobs import JobConfig, effective_job_timeout
 from ..config.rules import (
     RuleConfig,
     RuleStep,
@@ -24,8 +25,9 @@ from ..config.rules import (
     rule_fingerprint,
     step_name,
 )
+from ..jobs.service import JOB_DEF_TYPE, job_fingerprint
 from ..manual_run import ManualOutcome, execute_command, script_properties, systemd_run_argv
-from ..rules.templates import TemplateError, raw_step_args, render_step_args
+from ..rules.templates import EVENT_FIELDS, JOB_EVENT_FIELDS, TemplateError, raw_step_args, render_step_args
 from ..store.confirmations import ConfirmationRepo
 from ..store.db import Database
 from ..store.definitions import DefinitionStateRepo
@@ -93,6 +95,7 @@ class RunExecutor:
         self._stopping = False
         self._workers: list[asyncio.Task[None]] = []
         self._busy = 0
+        self._running_defs: set[str] = set()      # job keys executing: a job never runs parallel to itself
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -165,6 +168,9 @@ class RunExecutor:
 
     async def _process(self, run: Run) -> None:
         self._busy += 1
+        key = f"{run.def_type}:{run.def_id}" if run.def_type == JOB_DEF_TYPE else None
+        if key is not None:
+            self._running_defs.add(key)
         try:
             try:
                 await self._execute_run(run)
@@ -174,27 +180,45 @@ class RunExecutor:
                 log.exception("executor: run %s failed unexpectedly", run.id)
                 self._safe_handle_crashed_run(run, exc)
         finally:
+            if key is not None:
+                self._running_defs.discard(key)
             self._busy -= 1
+            self.wake()                   # a queued run of the same job may go now
 
     def _claim(self) -> Run | None:
         with self._db.transaction():
-            return self._runs.claim_next(self._now())
+            return self._runs.claim_next(self._now(), exclude_defs=self._running_defs)
 
     async def run_next(self) -> bool:
         """Run one queued run (used by tests and by the worker loop); False when the queue is empty."""
         run = self._claim()
         if run is None:
             return False
-        await self._execute_run(run)
+        key = f"{run.def_type}:{run.def_id}" if run.def_type == JOB_DEF_TYPE else None
+        if key is not None:
+            self._running_defs.add(key)
+        try:
+            await self._execute_run(run)
+        finally:
+            if key is not None:
+                self._running_defs.discard(key)
         return True
 
     # --- one run -------------------------------------------------------------
 
     async def _execute_run(self, run: Run) -> None:
+        if run.def_type == JOB_DEF_TYPE:
+            await self._execute_job_run(run)
+            return
+        if run.def_type != RULE_DEF_TYPE:
+            now = self._now()
+            with self._db.transaction():
+                self._runs.finish(run.id, "failed", now=now, error=f"{run.def_type} not found")
+                self._finish_linked_confirmation(run, now=now)
+            return
         snapshot = self._snapshot_provider()
         policy = snapshot.policy
-        rule = next((item for item in snapshot.rules if item.id == run.def_id), None) \
-            if run.def_type == RULE_DEF_TYPE else None
+        rule = next((item for item in snapshot.rules if item.id == run.def_id), None)
         params = run.params if isinstance(run.params, dict) else {}
         event_payload = params.get("event") if isinstance(params.get("event"), dict) else {}
         now = self._now()
@@ -230,69 +254,13 @@ class RunExecutor:
                 self._finish_linked_confirmation(run, now=now)
             return
         if policy.defaults.dry_run or rule.mode == "dry_run":
-            self._finish_as_dry_run(run, rule, event_payload, now)
+            self._finish_as_dry_run(run, RULE_DEF_TYPE, rule.id, list(rule.steps), event_payload, now)
             return
-        definition = {"id": rule.id, "type": run.def_type}
         timeout_seconds = effective_rule_timeout(rule, policy)
-        deadline = time.monotonic() + timeout_seconds
-        steps_context: dict[str, dict[str, Any]] = {}
-        failed_any = False
-        first_error: str | None = None
-        chain_timed_out = False
-
-        for index, step in enumerate(rule.steps):
-            name = step_name(step, index)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                chain_timed_out = True
-                first_error = first_error or "timeout"
-                self._skip_remaining(run, rule, rule.steps, index, "timeout")
-                break
-            try:
-                rendered = render_step_args(
-                    step, event=event_payload, definition=definition, steps=steps_context)
-            except TemplateError as exc:
-                error = redact_text(f"template: {exc}")
-                now = self._now()
-                with self._db.transaction():
-                    step_id = self._runs.start_step(
-                        run_id=run.id, step_index=index, name=name, tool=step.tool,
-                        args=raw_step_args(step), now=now)
-                    self._runs.finish_step(step_id, status="failed", now=now, error=error, duration_ms=0)
-                    self._audit_step(run, rule, step, index, name, raw_step_args(step), "error", error, now)
-                failed_any = True
-                first_error = first_error or error
-                steps_context[name] = _step_context("failed", error=error)
-                if step.on_error == "stop":
-                    self._skip_remaining(run, rule, rule.steps, index + 1, "previous step failed")
-                    break
-                continue
-
-            if step.tool == "notify":
-                posted, result = self._run_notify(run, rule, step, index, name, rendered)
-                if posted:
-                    self._on_outbox()
-            else:
-                result, chain_timed_out = await self._run_command_step(
-                    run, rule, policy, step, index, name, rendered, remaining, deadline)
-            now = self._now()
-            steps_context[name] = _step_context(
-                result.status, exit_code=result.exit_code, stdout_tail=result.stdout_tail,
-                stderr_tail=result.stderr_tail, error=result.error, duration_ms=result.duration_ms)
-            if result.status == "failed":
-                failed_any = True
-                first_error = first_error or result.error or "step failed"
-                if chain_timed_out:
-                    self._skip_remaining(run, rule, rule.steps, index + 1, "timeout")
-                    break
-                if step.on_error == "stop":
-                    self._skip_remaining(run, rule, rule.steps, index + 1, "previous step failed")
-                    break
-
-        final_status = "failed" if (failed_any or chain_timed_out) else "succeeded"
-        final_error = (first_error if failed_any else None)
-        if chain_timed_out:
-            final_error = "timeout"
+        final_status, final_error = await self._run_chain(
+            run, policy=policy, def_type=RULE_DEF_TYPE, def_id=rule.id, steps=list(rule.steps),
+            timeout_seconds=timeout_seconds, event_payload=event_payload,
+            event_fields=EVENT_FIELDS)
         now = self._now()
         breaker_notified = False
         with self._db.transaction():
@@ -302,17 +270,142 @@ class RunExecutor:
         if breaker_notified:
             self._on_outbox()
 
+    async def _execute_job_run(self, run: Run) -> None:
+        snapshot = self._snapshot_provider()
+        policy = snapshot.policy
+        job = next((item for item in snapshot.jobs if item.id == run.def_id), None)
+        params = run.params if isinstance(run.params, dict) else {}
+        event_payload = params.get("event") if isinstance(params.get("event"), dict) else {}
+        now = self._now()
+        if job is None:
+            with self._db.transaction():
+                self._runs.finish(run.id, "failed", now=now, error="job not found")
+                self._audit.write(
+                    actor=JOB_DEF_TYPE, actor_id=run.def_id, action="job.not_found", target=run.def_id,
+                    result="error", detail="job not found", run_id=run.id)
+                self._finish_linked_confirmation(run, now=now)
+            return
+        pinned = params.get("job_hash")
+        if isinstance(pinned, str) and pinned != job_fingerprint(job):
+            with self._db.transaction():
+                self._runs.finish(run.id, "cancelled", now=now, error="job changed")
+                self._audit.write(
+                    actor=JOB_DEF_TYPE, actor_id=job.id, action="job.job_changed", target=job.id,
+                    result="cancelled", detail="job_changed", run_id=run.id)
+                self._finish_linked_confirmation(run, now=now)
+            return
+        if not job.enabled:
+            with self._db.transaction():
+                self._runs.finish(run.id, "cancelled", now=now, error="job disabled")
+                self._audit.write(
+                    actor=JOB_DEF_TYPE, actor_id=job.id, action="job.disabled_skip", target=job.id,
+                    result="disabled", detail="job is disabled in configuration", run_id=run.id)
+                self._finish_linked_confirmation(run, now=now)
+            return
+        if policy.defaults.dry_run:
+            self._finish_as_dry_run(run, JOB_DEF_TYPE, job.id, list(job.steps), event_payload, now)
+            return
+        final_status, final_error = await self._run_chain(
+            run, policy=policy, def_type=JOB_DEF_TYPE, def_id=job.id, steps=list(job.steps),
+            timeout_seconds=effective_job_timeout(job, policy), event_payload=event_payload,
+            event_fields=JOB_EVENT_FIELDS)
+        notified = False
+        finish_now = self._now()
+        with self._db.transaction():
+            self._runs.finish(run.id, final_status, now=finish_now, error=final_error)
+            self._finish_linked_confirmation(run, now=finish_now)
+            self._definitions.record_outcome(
+                JOB_DEF_TYPE, job.id, now=finish_now, succeeded=final_status == "succeeded")
+            if final_status == "failed" and job.notify_on_failure:
+                text = (f"assistantd: job «{job.id}» завершился с ошибкой: {final_error} "
+                        f"(run {run.id})")
+                notified = self._enqueue_notice(text, "warning", finish_now)
+        if notified:
+            self._on_outbox()
+
+    async def _run_chain(
+        self, run: Run, *, policy: PolicyConfig, def_type: str, def_id: str, steps: list[RuleStep],
+        timeout_seconds: float, event_payload: dict[str, Any], event_fields: tuple[str, ...],
+    ) -> tuple[str, str | None]:
+        """Execute one chain (rule or job): steps in order, templates per step, chain timeout."""
+        definition = {"id": def_id, "type": def_type}
+        deadline = time.monotonic() + timeout_seconds
+        steps_context: dict[str, dict[str, Any]] = {}
+        failed_any = False
+        first_error: str | None = None
+        chain_timed_out = False
+
+        for index, step in enumerate(steps):
+            name = step_name(step, index)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                chain_timed_out = True
+                first_error = first_error or "timeout"
+                self._skip_remaining(run, def_type, def_id, steps, index, "timeout")
+                break
+            try:
+                rendered = render_step_args(
+                    step, event=event_payload, definition=definition, steps=steps_context,
+                    event_fields=event_fields)
+            except TemplateError as exc:
+                error = redact_text(f"template: {exc}")
+                now = self._now()
+                with self._db.transaction():
+                    step_id = self._runs.start_step(
+                        run_id=run.id, step_index=index, name=name, tool=step.tool,
+                        args=raw_step_args(step), now=now)
+                    self._runs.finish_step(step_id, status="failed", now=now, error=error, duration_ms=0)
+                    self._audit_step(run, def_type, def_id, step, index, name, raw_step_args(step),
+                                     "error", error, now)
+                failed_any = True
+                first_error = first_error or error
+                steps_context[name] = _step_context("failed", error=error)
+                if step.on_error == "stop":
+                    self._skip_remaining(run, def_type, def_id, steps, index + 1, "previous step failed")
+                    break
+                continue
+
+            if step.tool == "notify":
+                posted, result = self._run_notify(run, def_type, def_id, step, index, name, rendered)
+                if posted:
+                    self._on_outbox()
+            else:
+                result, chain_timed_out = await self._run_command_step(
+                    run, def_type, def_id, policy, step, index, name, rendered, remaining, deadline)
+            now = self._now()
+            steps_context[name] = _step_context(
+                result.status, exit_code=result.exit_code, stdout_tail=result.stdout_tail,
+                stderr_tail=result.stderr_tail, error=result.error, duration_ms=result.duration_ms)
+            if result.status == "failed":
+                failed_any = True
+                first_error = first_error or result.error or "step failed"
+                if chain_timed_out:
+                    self._skip_remaining(run, def_type, def_id, steps, index + 1, "timeout")
+                    break
+                if step.on_error == "stop":
+                    self._skip_remaining(run, def_type, def_id, steps, index + 1, "previous step failed")
+                    break
+
+        final_status = "failed" if (failed_any or chain_timed_out) else "succeeded"
+        final_error = first_error if failed_any else None
+        if chain_timed_out:
+            final_error = "timeout"
+        return final_status, final_error
+
     def _finish_as_dry_run(
-        self, run: Run, rule: RuleConfig, event_payload: dict[str, Any], now: datetime,
+        self, run: Run, def_type: str, def_id: str, steps: list[RuleStep],
+        event_payload: dict[str, Any], now: datetime,
     ) -> None:
-        definition = {"id": rule.id, "type": RULE_DEF_TYPE}
+        definition = {"id": def_id, "type": def_type}
+        event_fields = JOB_EVENT_FIELDS if def_type == JOB_DEF_TYPE else EVENT_FIELDS
         steps_context: dict[str, dict[str, Any]] = {}
         with self._db.transaction():
-            for index, step in enumerate(rule.steps):
+            for index, step in enumerate(steps):
                 name = step_name(step, index)
                 try:
                     rendered = render_step_args(
-                        step, event=event_payload, definition=definition, steps=steps_context)
+                        step, event=event_payload, definition=definition, steps=steps_context,
+                        event_fields=event_fields)
                     error = None
                 except TemplateError as exc:
                     rendered = raw_step_args(step)
@@ -323,7 +416,7 @@ class RunExecutor:
                 steps_context[name] = _step_context("dry_run", error=error, duration_ms=0)
             self._runs.finish(run.id, "dry_run", now=now, error=None, clear_started=True)
             self._audit.write(
-                actor=RULE_DEF_TYPE, actor_id=rule.id, action="rule.dry_run", target=rule.id,
+                actor=def_type, actor_id=def_id, action=f"{def_type}.dry_run", target=def_id,
                 result="dry_run", detail=f"run {run.id}", run_id=run.id)
             self._finish_linked_confirmation(run, now=now)
 
@@ -370,7 +463,7 @@ class RunExecutor:
                     self._runs.finish(run.id, "failed", now=now, error=error)
                     self._finish_linked_confirmation(run, now=now)
                     self._audit.write(
-                        actor=RULE_DEF_TYPE, actor_id=run.def_id, action="rule.executor_error",
+                        actor=run.def_type, actor_id=run.def_id, action=f"{run.def_type}.executor_error",
                         target=run.def_id, result="error", detail=type(exc).__name__, run_id=run.id)
             except Exception:
                 log.exception("executor: could not record failed run %s", run.id)
@@ -384,8 +477,10 @@ class RunExecutor:
         policy = snapshot.policy
         rule = next((item for item in snapshot.rules if item.id == run.def_id), None) \
             if run.def_type == RULE_DEF_TYPE else None
+        job = next((item for item in snapshot.jobs if item.id == run.def_id), None) \
+            if run.def_type == JOB_DEF_TYPE else None
         error = redact_text(f"internal error: {type(exc).__name__}")
-        breaker_notified = False
+        notified = False
         with self._db.transaction():
             self._db.conn.execute(
                 "UPDATE run_steps SET status = 'failed', error = ?, finished_at = ? "
@@ -393,16 +488,21 @@ class RunExecutor:
             self._runs.finish(run.id, "failed", now=now, error=error)
             self._finish_linked_confirmation(run, now=now)
             self._audit.write(
-                actor=RULE_DEF_TYPE, actor_id=run.def_id, action="rule.executor_error",
+                actor=run.def_type, actor_id=run.def_id, action=f"{run.def_type}.executor_error",
                 target=run.def_id, result="error", detail=type(exc).__name__, run_id=run.id)
             if rule is not None:
-                breaker_notified = self._update_breaker_locked(
-                    run, rule, policy, "failed", now)
-        if breaker_notified:
+                notified = self._update_breaker_locked(run, rule, policy, "failed", now)
+            elif job is not None:
+                self._definitions.record_outcome(JOB_DEF_TYPE, job.id, now=now, succeeded=False)
+                if job.notify_on_failure:
+                    text = (f"assistantd: job «{job.id}» завершился с ошибкой: {error} "
+                            f"(run {run.id})")
+                    notified = self._enqueue_notice(text, "warning", now)
+        if notified:
             self._on_outbox()
 
     async def _run_command_step(
-        self, run: Run, rule: RuleConfig, policy: PolicyConfig, step: RuleStep, index: int, name: str,
+        self, run: Run, def_type: str, def_id: str, policy: PolicyConfig, step: RuleStep, index: int, name: str,
         rendered: dict[str, Any], remaining: float, deadline: float,
     ) -> tuple[StepResult, bool]:
         now = self._now()
@@ -440,13 +540,13 @@ class RunExecutor:
                 step_id, status=result.status, now=finished, exit_code=result.exit_code,
                 stdout_tail=result.stdout_tail, stderr_tail=result.stderr_tail, error=result.error,
                 duration_ms=result.duration_ms)
-            self._audit_step(run, rule, step, index, name, rendered,
+            self._audit_step(run, def_type, def_id, step, index, name, rendered,
                              "ok" if result.status == "succeeded" else "error",
                              _step_detail(result), finished)
         return result, chain_timed_out
 
     def _run_notify(
-        self, run: Run, rule: RuleConfig, step: RuleStep, index: int, name: str, rendered: dict[str, Any],
+        self, run: Run, def_type: str, def_id: str, step: RuleStep, index: int, name: str, rendered: dict[str, Any],
     ) -> tuple[bool, StepResult]:
         now = self._now()
         started = time.monotonic()
@@ -467,8 +567,8 @@ class RunExecutor:
                     enqueued = True
             duration = max(0, int((time.monotonic() - started) * 1000))
             self._runs.finish_step(step_id, status="succeeded", now=now, duration_ms=duration)
-            self._audit_step(run, rule, step, index, name, rendered, "ok", "queued" if enqueued else "no channels",
-                             now)
+            self._audit_step(run, def_type, def_id, step, index, name, rendered, "ok",
+                             "queued" if enqueued else "no channels", now)
         return enqueued, StepResult(status="succeeded", duration_ms=duration)
 
     # --- tools ---------------------------------------------------------------
@@ -518,7 +618,9 @@ class RunExecutor:
 
     # --- helpers -------------------------------------------------------------
 
-    def _skip_remaining(self, run: Run, rule: RuleConfig, steps: list[RuleStep], start: int, reason: str) -> None:
+    def _skip_remaining(
+        self, run: Run, def_type: str, def_id: str, steps: list[RuleStep], start: int, reason: str,
+    ) -> None:
         now = self._now()
         with self._db.transaction():
             for index in range(start, len(steps)):
@@ -527,10 +629,10 @@ class RunExecutor:
                 self._runs.insert_step(
                     run_id=run.id, step_index=index, name=name, tool=step.tool, args=None,
                     status="skipped", now=now)
-                self._audit_step(run, rule, step, index, name, None, "skipped", reason, now)
+                self._audit_step(run, def_type, def_id, step, index, name, None, "skipped", reason, now)
 
     def _audit_step(
-        self, run: Run, rule: RuleConfig, step: RuleStep, index: int, name: str,
+        self, run: Run, def_type: str, def_id: str, step: RuleStep, index: int, name: str,
         args: dict[str, Any] | None, result: str, detail: str | None, now: datetime,
     ) -> None:
         target = name
@@ -539,7 +641,7 @@ class RunExecutor:
         elif step.tool == "systemctl":
             target = step.args.unit
         self._audit.write(
-            actor=RULE_DEF_TYPE, actor_id=rule.id, action=f"rule.{step.tool}", target=target,
+            actor=def_type, actor_id=def_id, action=f"{def_type}.{step.tool}", target=target,
             args=redact_details(args) if args is not None else {}, result=result,
             detail=detail, run_id=run.id)
 
