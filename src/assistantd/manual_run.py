@@ -297,6 +297,10 @@ class ManualRunner:
         manual = self._manual()
         return True if manual is None else manual.confirm
 
+    def otp_enabled(self) -> bool:
+        manual = self._manual()
+        return manual is not None and manual.otp.enabled
+
     def dry_run(self) -> bool:
         return bool(self._policy_provider().defaults.dry_run)
 

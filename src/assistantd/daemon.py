@@ -43,6 +43,7 @@ from .outbox_sender import OutboxSender
 from .paths import DataPaths
 from .reminders import ReminderService
 from .rpc import RpcDispatcher
+from .otp_rpc import register_otp
 from .rules.engine import RuleEngine
 from .scheduler import Scheduler
 from .manual_run import ManualRunner, stop_units
@@ -365,7 +366,10 @@ class Daemon:
                   housekeeping_run=self._housekeeping_now)
         api.register(dispatcher)
         self._dispatcher, self._api = dispatcher, api
-        self._unix_server = UnixRpcServer(self._paths.socket_path, dispatcher)
+        unix_dispatcher = RpcDispatcher()
+        api.register(unix_dispatcher)
+        register_otp(unix_dispatcher, self._db)
+        self._unix_server = UnixRpcServer(self._paths.socket_path, unix_dispatcher)
         self._http_server = self._make_http_server() if self._snapshot.policy.network.http.enabled else None
 
     def _make_http_server(self) -> HttpRpcServer:
@@ -1015,6 +1019,8 @@ class Daemon:
             checks.append(await self._check_ping())
         if "tailscale_status" in types:
             checks.append(await self._check_tailscale(snapshot))
+        if "ups_nut" in types:
+            checks.append(await self._check_ups_nut(snapshot))
         return checks
 
     async def _check_journal(self, snapshot: ConfigSnapshot) -> Check:
@@ -1099,6 +1105,31 @@ class Daemon:
             return _check("tailscale", False, "invalid JSON")
         state = str(payload.get("BackendState") or "unknown")
         return _check("tailscale", state == "Running", f"state={state}")
+
+    async def _check_ups_nut(self, snapshot: ConfigSnapshot) -> Check:
+        binary = shutil.which("upsc")
+        if binary is None:
+            return _check("ups_nut", False, "upsc not found in PATH (нужен пакет NUT)")
+        targets = list(dict.fromkeys(
+            monitor_checks.upsc_target(monitor) for monitor in snapshot.monitors if monitor.type == "ups_nut"))
+        problems: list[str] = []
+        good: list[str] = []
+        for target in targets:
+            try:
+                result = await monitor_checks.run_command([binary, target], 5.0)
+            except Exception as exc:
+                problems.append(f"{target}: {_error_text(exc)}")
+                continue
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip() or f"exit {result.returncode}"
+                problems.append(f"{target}: {redact_text(detail)}")
+            elif not monitor_checks.parse_upsc_output(result.stdout).get("ups.status"):
+                problems.append(f"{target}: no ups.status in upsc output")
+            else:
+                good.append(f"{target} ok")
+        if problems:
+            return _check("ups_nut", False, "; ".join(problems + good))
+        return _check("ups_nut", True, "; ".join(good))
 
 
 async def run_daemon(paths: DataPaths) -> int:

@@ -160,7 +160,14 @@ _STAGE1_SCHEMA = (
     )""",
 )
 
-MIGRATIONS: tuple[Migration, ...] = (Migration(1, "stage1_full_schema", _STAGE1_SCHEMA),)
+MIGRATIONS: tuple[Migration, ...] = (Migration(1, "stage1_full_schema", _STAGE1_SCHEMA), Migration(2, "manual_access_codes", (
+    """CREATE TABLE otp_codes (id INTEGER PRIMARY KEY AUTOINCREMENT, code_hash TEXT NOT NULL UNIQUE,
+       label TEXT NOT NULL, max_uses INTEGER NOT NULL, used_count INTEGER NOT NULL DEFAULT 0,
+       ttl_seconds INTEGER NOT NULL, created_at TEXT NOT NULL, first_used_at TEXT, expires_at TEXT, revoked_at TEXT)""",
+    "CREATE TABLE otp_failures (user_id INTEGER NOT NULL, failed_at TEXT NOT NULL)",
+    "CREATE INDEX otp_failures_user_time ON otp_failures (user_id, failed_at)",
+    "CREATE TABLE otp_locks (user_id INTEGER PRIMARY KEY, locked_until TEXT NOT NULL)",
+)))
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version
 
 

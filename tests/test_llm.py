@@ -495,3 +495,14 @@ async def test_llm_api_status_and_ask(tmp_path):
 
     proposed = await call("llm.propose_config", {"target": "policy", "document": {"defaults": {"dry_run": True}}})
     assert proposed["error"]["code"] == -32002                         # invalid state: confirmation unavailable
+
+async def test_llm_job_confirmation_cannot_bypass_enabled_access_codes(tmp_path):
+    provider = FakeProvider([tool_call('jobs_run', {'job_id': 'nightly'}), text_answer('Подтвердите.')])
+    s = build(tmp_path, provider=provider)
+    result = await s.llm.ask('запусти nightly', origin='telegram', actor_id='1', chat_id=1, user_id=1)
+    path = s.config_dir / 'policy.yaml'
+    path.write_text(path.read_text().replace('    confirm: true', '    confirm: true\n    otp:\n      enabled: true'))
+    s.loader.reload()
+    reply, _, _ = s.llm.confirm_decision(result.pending_confirmation_id, 'approve', user_id=1, chat_id=1, now=T0)
+    assert s.runs.list(def_type='job') == []
+    assert 'код' in reply.lower()

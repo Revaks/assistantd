@@ -66,8 +66,13 @@ class ManualShellConfig(_Model):
     max_output: int = Field(default=4096, ge=64, le=65536)
 
 
+class ManualOtpConfig(_Model):
+    enabled: bool = False
+
+
 class ManualConfig(_Model):
     confirm: bool = True
+    otp: ManualOtpConfig = ManualOtpConfig()
     shell: ManualShellConfig = ManualShellConfig()
 
 
@@ -149,6 +154,9 @@ class LlmConfig(_Model):
     base_url: str = "http://127.0.0.1:11434"
     model: str = "qwen2.5:7b-instruct"
     timeout: Duration = "30s"
+    think: bool | None = Field(default=None, strict=True)
+    num_ctx: int | None = Field(default=None, strict=True, ge=1024, le=131072)
+    num_predict: int | None = Field(default=None, strict=True, ge=1, le=32768)
     max_tool_calls_per_request: int = 8
     confirm_mutating: bool = True
 

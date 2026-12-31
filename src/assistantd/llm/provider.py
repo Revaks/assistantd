@@ -34,11 +34,18 @@ class LlmProvider(Protocol):
 class OllamaProvider:
     """`POST {base_url}/api/chat` with `stream: false`, temperature 0, tools as given."""
 
-    def __init__(self, base_url: str, model: str, timeout: str | float, *, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, base_url: str, model: str, timeout: str | float, *, client: httpx.AsyncClient | None = None,
+                 think: bool | None = None, num_ctx: int | None = None, num_predict: int | None = None) -> None:
         self._url = base_url.rstrip("/") + "/api/chat"
         self._model = model
         self._timeout = parse_duration(timeout).total_seconds() if isinstance(timeout, str) else float(timeout)
         self._client = client          # tests may hand in a client over a MockTransport
+        self._think = think
+        self._options = {"temperature": 0}
+        if num_ctx is not None:
+            self._options["num_ctx"] = num_ctx
+        if num_predict is not None:
+            self._options["num_predict"] = num_predict
 
     @property
     def model(self) -> str:
@@ -53,8 +60,10 @@ class OllamaProvider:
             "model": self._model,
             "messages": messages,
             "stream": False,
-            "options": {"temperature": 0},
+            "options": dict(self._options),
         }
+        if self._think is not None:
+            payload["think"] = self._think
         if tools:
             payload["tools"] = tools
         try:

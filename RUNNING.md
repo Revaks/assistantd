@@ -137,10 +137,39 @@ CLI (`assistant`) говорит с демоном через сокет; код
 
 Telegram-команды состояния: `/status`, `/reminders`, `/monitors`, `/rules` (`/rules enable|disable <id>`), `/runs [n]`, `/help`. Ручное управление из Telegram (спека §10.2, уровни 2–3; секция `telegram.manual` в `policy.yaml`):
 
-* `/run <имя> [аргументы…]` — запуск allowlist-скрипта из `policy.scripts` (скрипты приоритетнее jobs; аргументы разбираются `shlex.split(posix=True)` без shell, ≤ 32 аргументов по 4096 символов); `/sh <команда>` — произвольная shell-команда, только при `telegram.manual.shell.enabled: true` (по умолчанию выключена: `timeout: 60s`, `max_output: 4096`).
-* По умолчанию (`telegram.manual.confirm: true`) обе команды требуют подтверждения inline-кнопками «✅ Выполнить» / «❌ Отмена» (`manual:approve:<id>` / `manual:deny:<id>`, срок `defaults.confirmation_timeout` = 10m); кнопка принимается только тем же `user_id` в том же личном чате, повторный клик/approve после истечения не запускают команду повторно. `confirm: false` запускает сразу (всё равно с аудитом `requested`).
+* `/run <имя> [аргументы…]` — запуск allowlist-скрипта из `policy.scripts` или job из `jobs.yaml` (скрипты приоритетнее jobs; аргументы разбираются `shlex.split(posix=True)` без shell, ≤ 32 аргументов по 4096 символов; jobs аргументы не принимают); `/sh <команда>` — произвольная shell-команда, только при `telegram.manual.shell.enabled: true` (по умолчанию выключена: `timeout: 60s`, `max_output: 4096`).
+* Если коды доступа выключены, по умолчанию (`telegram.manual.confirm: true`) обе команды требуют подтверждения inline-кнопками «✅ Выполнить» / «❌ Отмена» (`manual:approve:<id>` / `manual:deny:<id>`, срок `defaults.confirmation_timeout` = 10m); кнопка принимается только тем же `user_id` в том же личном чате, повторный клик/approve после истечения не запускают команду повторно. `confirm: false` запускает сразу (всё равно с аудитом `requested`).
 * Исполнение — от пользователя, без sudo: `systemd-run --user --quiet --pipe --wait --collect --unit=assistantd-manual-<id>` с `NoNewPrivileges=yes`, `PrivateTmp=yes`, `RuntimeMaxSec=<N>s` (для `/run` — плюс `ProtectSystem=strict`, `ReadWritePaths`, `MemoryMax`, `CPUQuota` из песочницы скрипта; для `/sh` — без `ProtectSystem`, рабочий каталог — домашний). Имя юнита сохраняется в payload подтверждения; при таймауте, отмене, остановке демона и стартовой сверке после его падения юнит останавливается (`systemctl --user kill --signal=SIGKILL` + `stop`). Аргументы и текст команды идут после `--`; вывод каждого потока сохраняется хвостом (`/sh` — до `max_output` байт, `/run` — до `defaults.step_max_output_bytes`) и приходит в чат с пометкой об обрезке.
 * `defaults.dry_run: true` блокирует `/run` и `/sh` (аудит `denied`, detail `dry_run`); не больше 8 ожидающих подтверждений на пользователя и не больше 4 одновременно исполняемых ручных команд. Аудит: `manual.run_script`, `manual.run_job`, `manual.shell` с `actor = user`/`actor_id` = Telegram user_id; аргументы/команда — с редакцией секретов (`***`), сам payload подтверждения в БД — точный. При старте просроченные `pending` и незавершённые `approved` подтверждения переводятся в `expired` (сообщение «исполнение прервано рестартом, результат неизвестен») и не перезапускаются; просроченные подтверждения гасятся watchdog-циклом.
+
+### Коды доступа к ручным командам Telegram
+
+По умолчанию проверка кодов выключена. Чтобы включить её, добавьте в `policy.yaml`:
+
+```yaml
+telegram:
+  allowed_user_ids: [YOUR_TELEGRAM_USER_ID]
+  manual:
+    otp:
+      enabled: true
+    shell:
+      enabled: true  # только если нужен /sh
+```
+
+Примените политику через `assistant reload`. Ограничения `defaults.dry_run` и `shell.enabled` продолжают действовать; не отключайте dry-run и не включайте shell, пока не готовы выполнять команды. Выпускайте коды только в доверенном терминале на сервере:
+
+```sh
+assistant otp generate --count 5 --uses 30 --ttl 24h --label personal
+assistant otp list
+assistant otp status
+assistant otp revoke 1
+```
+
+Сохраните выданные коды: они показываются один раз. В базе хранятся хеши. Неиспользованный код бессрочен; после первого успешного принятия команды он действует до истечения срока или лимита применений. Использование списывается при принятии, даже если последующий запуск завершится ошибкой. Синтаксис: `/sh КОД uptime` или `/run КОД имя-скрипта аргументы`. Код вводится с дефисами или без, регистр не важен. После пяти неверных попыток за 10 минут доступ блокируется на 10 минут для этого пользователя. Выданные ранее кнопки подтверждения не обходят проверку кода.
+
+Бот пытается удалить сообщение с кодом, но Telegram может отказать: проверьте историю чата. Код, отправленный через Telegram, доступен в сообщении до удаления и может быть перехвачен при компрометации аккаунта; повторно используемый код не является одноразовым вторым фактором. При подозрении на утечку отзовите его. Код не защищает от доступа к тому же Unix-пользователю сервера или от использования других каналов управления, например HTTP API.
+
+Когда проверка кодов включена, запуск jobs через LLM отключён: используйте `/run` с кодом. Другие инструменты LLM и изменения конфигурации остаются под управлением своих политик и подтверждений.
 
 ## Мониторинг (monitors.yaml)
 
@@ -151,8 +180,8 @@ Telegram-команды состояния: `/status`, `/reminders`, `/monitors`
 | поле | по умолчанию | смысл |
 |------|--------------|-------|
 | `id` | — | `^[a-z][a-z0-9_-]{1,63}$`, уникален |
-| `type` | — | один из 13 типов ниже |
-| `params` | — | параметры типа (лишние поля запрещены); можно опустить, если все поля параметров имеют значения по умолчанию (`load`, `temperature`, `systemd_failed`, `journal_errors`, `battery`, `tailscale_status`) |
+| `type` | — | один из 14 типов ниже |
+| `params` | — | параметры типа (лишние поля запрещены); можно опустить, если все поля параметров имеют значения по умолчанию (`load`, `temperature`, `systemd_failed`, `journal_errors`, `battery`, `tailscale_status`, `ups_nut`) |
 | `thresholds` | — | `{warn, crit}` для числовых типов (для `file_age` — длительности `26h`, `50h`) |
 | `interval` | `defaults.monitor_interval` (`60s`) | период проверки |
 | `timeout` | `defaults.monitor_timeout` (`5s`) | таймаут одной проверки (команда/HTTP-запрос/вся проверка) |
@@ -178,6 +207,7 @@ Telegram-команды состояния: `/status`, `/reminders`, `/monitors`
 | `file_age` | `path` | секунды с `mtime`; отсутствие файла → `crit`, `details.error = "missing"` | `warn ≤ crit`, длительности |
 | `tailscale_status` | `required_peers?: [имя или IP]` | `ok` если `BackendState = Running` и все пиры `Online`; иначе `crit`; в details `backend_state`, `offline_peers` | не используются |
 | `ping_check` | `host`, `count?` (1), `timeout?` (2s) | `ok` если ≥ 1 ICMP-ответ; `latency_ms` в details; общий `timeout` монитора должен покрывать `(count−1)·1s + params.timeout` (иначе таймаут проверки → `unknown`) | не используются |
+| `ups_nut` | `ups?` (`ups`), `host?` (`127.0.0.1`), `port?` | `upsc <ups>@<host>[:<port>]` без shell; заряд `battery.charge` % (или пусто, если ИБП его не отдаёт); статус по токенам `ups.status`: `OB`/`LB`/`FSD`/`OFF` → `crit`, `RB`/`OVER`/`DISCHRG` → `warn`, `OL` → `ok`; в details `status`, `status_flags`, `unknown_flags`, `charge`, `load`, `voltage` | опционально, `warn ≥ crit` (заряд) |
 
 Поведение:
 
@@ -186,10 +216,10 @@ Telegram-команды состояния: `/status`, `/reminders`, `/monitors`
 - **Ошибки**: исключение или таймаут → `error`: `consecutive_errors += 1`, `last_error`; после `defaults.monitor_max_consecutive_errors` (3) ошибок подряд и статусе не `unknown` — переход в `unknown` (событие + критический алерт). Успешная проверка обнуляет счётчик и возвращает из `unknown`.
 - **События и алерты**: переход пишет `monitor.state_changed` в `events` (`{monitor_id, previous_state, state, value, summary, details, ts}`) и в той же транзакции ставит уведомление в outbox: `warn → warning`, `crit|unknown → critical`, `ok → info` («восстановлено»); текст содержит id, состояние, summary и значение. Пока статус `warn|crit|unknown`, уведомление повторяется каждые `repeat_every` (`last_notified_at`, `last_notified_level` в `monitor_state`). Если включённых каналов нет, событие пишется, состояние обновляется, но уведомление не создаётся.
 - **Старт и reload**: при старте все мониторы ставятся на немедленную проверку (кандидаты дебаунса восстанавливаются из БД; проверки идут фоновыми задачами и не задерживают напоминания). Мониторы с тем же `id` и `type` сохраняют состояние и расписание; новый `id` начинает с чистого состояния; изменённый `type` сбрасывает состояние с аудитом `monitor.reset` (устаревшая строка состояния без записи типа считается соответствующей текущему типу — кандидат дебаунса сохраняется); удалённые удаляются из `monitor_state` (аудит `monitor.removed`), история `events` остаётся до retention.
-- **Сеть/система**: `tailscale_status` запускает `network.tailscale.bin status --json` (по умолчанию `tailscale`), без shell; ненулевой код/невалидный JSON → `error` → `unknown`, состояния `Stopped`/`NeedsLogin`/`NeedsMachineAuth` → `crit`; имена пиров сравниваются точно с `HostName`, `DNSName` без завершающей точки или tailnet IP. `ping_check` запускает `ping -n -c <count> -W <секунды> -- <host>`; если сокет недоступен по правам — `error` → `unknown` с подсказкой в `details.hint` использовать `tcp_check`. `journal_errors` с системным scope читает `journalctl --system` (с `--user` для scope `user`) без `--quiet`: любое непустое stderr при коде выхода 0 считается ошибкой проверки → `unknown`, а не нулём ошибок (fail-closed: подсказка «not seeing messages…» из-за отсутствия групп `systemd-journal`/`adm`, отсутствие системного журнала, предупреждения о повреждённых/усечённых journal-файлах и т.п.); `temperature`/`battery` при отсутствии доступа к сенсорам также уходят в `error` → `unknown`.
+- **Сеть/система**: `tailscale_status` запускает `network.tailscale.bin status --json` (по умолчанию `tailscale`), без shell; ненулевой код/невалидный JSON → `error` → `unknown`, состояния `Stopped`/`NeedsLogin`/`NeedsMachineAuth` → `crit`; имена пиров сравниваются точно с `HostName`, `DNSName` без завершающей точки или tailnet IP. `ping_check` запускает `ping -n -c <count> -W <секунды> -- <host>`; если сокет недоступен по правам — `error` → `unknown` с подсказкой в `details.hint` использовать `tcp_check`. `journal_errors` с системным scope читает `journalctl --system` (с `--user` для scope `user`) без `--quiet`: любое непустое stderr при коде выхода 0 считается ошибкой проверки → `unknown`, а не нулём ошибок (fail-closed: подсказка «not seeing messages…» из-за отсутствия групп `systemd-journal`/`adm`, отсутствие системного журнала, предупреждения о повреждённых/усечённых journal-файлах и т.п.); `temperature`/`battery` при отсутствии доступа к сенсорам также уходят в `error` → `unknown`. `ups_nut` запускает `upsc <ups>@<host>[:<port>]` без shell: `ups.status` разбирается по токенам (`OB`/`LB`/`FSD`/`OFF` → `crit`, `RB`/`OVER`/`DISCHRG` → `warn`, `OL`/`CHR` → `ok`, неизвестные токены попадают в `details.unknown_flags`), а `battery.charge` при заданных `thresholds` может только ухудшить статус (`OB` остаётся `crit` даже при 100% заряда); ненулевой код/пустой вывод/отсутствие `ups.status` → `error` → `unknown`.
 - **Просмотр**: `assistant monitors` (строки `id [status] value=… error=…`), RPC `monitors.list` / `monitors.get {id}`, Telegram `/monitors`. `system.status` считает `active_alerts` как число мониторов в `warn|crit|unknown`.
-- **Doctor**: если в `monitors.yaml` есть `journal_errors`, `temperature`/`battery`, `ping_check`, `tailscale_status`, к обычным проверкам добавляются `journal` (доступ к journalctl `--system`/`--user`, в том числе по stderr-предупреждению), `sensors` (сенсоры температуры/батареи), `ping` (запуск ping на loopback) и `tailscale` (CLI и `BackendState`). Секреты в summary/деталях/URL (ключи вида `api_key=…`, `refresh_token=…`, `client_secret=…`, `password=…`, `token=…`, `secret=…`, `Authorization: Basic/Bearer …`, userinfo в URL и т.п.) редактируются (`***`); обычные id мониторов, пути и имена юнитов в summary/деталях/параметрах/выдаче сохраняются (в сырых текстах ошибок внешних команд длинные токеноподобные подстроки могут редактироваться).
-- **Зависимости**: `psutil` и `httpx` входят в зависимости пакета; `journalctl`, `ping` и `tailscale` вызываются без shell из `PATH` (для tailscale путь настраивается `network.tailscale.bin`).
+- **Doctor**: если в `monitors.yaml` есть `journal_errors`, `temperature`/`battery`, `ping_check`, `tailscale_status`, `ups_nut`, к обычным проверкам добавляются `journal` (доступ к journalctl `--system`/`--user`, в том числе по stderr-предупреждению), `sensors` (сенсоры температуры/батареи), `ping` (запуск ping на loopback), `tailscale` (CLI и `BackendState`) и `ups_nut` (наличие `upsc` и опрос каждого настроенного ИБП). Секреты в summary/деталях/URL (ключи вида `api_key=…`, `refresh_token=…`, `client_secret=…`, `password=…`, `token=…`, `secret=…`, `Authorization: Basic/Bearer …`, userinfo в URL и т.п.) редактируются (`***`); обычные id мониторов, пути и имена юнитов в summary/деталях/параметрах/выдаче сохраняются (в сырых текстах ошибок внешних команд длинные токеноподобные подстроки могут редактироваться).
+- **Зависимости**: `psutil` и `httpx` входят в зависимости пакета; `journalctl`, `ping`, `tailscale` и `upsc` (NUT) вызываются без shell из `PATH` (для tailscale путь настраивается `network.tailscale.bin`).
 
 ## Правила и автореакции (rules.yaml)
 
@@ -301,6 +331,9 @@ llm:
   base_url: "http://127.0.0.1:11434"   # локальная Ollama
   model: "qwen2.5:7b-instruct"
   timeout: 30s
+  # think: false        # опционально: без дополнительного рассуждения, для поддерживаемых моделей
+  # num_ctx: 8192       # опционально: размер контекста в токенах
+  # num_predict: 1024   # опционально: предел генерации за один вызов
   max_tool_calls_per_request: 8
   confirm_mutating: true
 ```

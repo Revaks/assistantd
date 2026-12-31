@@ -1,5 +1,7 @@
 """Telegram commands and buttons (spec §10.2): one update, one transaction, the answer through the outbox."""
 
+from ..store.otp import OtpRepo
+
 import asyncio
 import logging
 import re
@@ -354,9 +356,9 @@ class TelegramCommandHandler:
             return _Reaction.of(self._finish(command.reminder_id, lambda rid: self._reminders.cancel(rid, actor_id=CHANNEL),
                                              "отменено"))
         if command.kind == "run":
-            return self._manual_run(command.text, now, user_id, chat_id)
+            return self._manual_with_otp("run", command.text, now, user_id, chat_id)
         if command.kind == "sh":
-            return self._manual_shell(command.text, now, user_id, chat_id)
+            return self._manual_with_otp("sh", command.text, now, user_id, chat_id)
         if command.kind == "unknown":
             free_text = (text or "").strip()
             if free_text and not free_text.startswith("/"):
@@ -458,6 +460,9 @@ class TelegramCommandHandler:
 
     # --- manual control (spec §10.2, levels 2-3) -----------------------------
 
+    def otp_enabled(self) -> bool:
+        return self._manual_ready() and self._manual.otp_enabled()
+
     def _manual_ready(self) -> bool:
         return self._manual is not None and self._confirmations is not None and self._audit is not None
 
@@ -471,7 +476,17 @@ class TelegramCommandHandler:
                 args=args or {}, result=result,
                 detail=None if detail is None else _audit_safe(detail))
 
-    def _manual_run(self, rest: str, now: datetime, user_id: int, chat_id: int) -> _Reaction:
+    def _manual_with_otp(self, kind: str, rest: str, now: datetime, user_id: int, chat_id: int) -> _Reaction:
+        code = None
+        if self._manual_ready() and self._manual.otp_enabled():
+            pieces = rest.strip().split(maxsplit=1)
+            if len(pieces) != 2:
+                return _Reaction("Ошибка: укажите код и команду.", False)
+            code, rest = pieces
+        method = self._manual_run if kind == "run" else self._manual_shell
+        return method(rest, now, user_id, chat_id, code=code)
+
+    def _manual_run(self, rest: str, now: datetime, user_id: int, chat_id: int, *, code: str | None = None) -> _Reaction:
         if not self._manual_ready():
             return _Reaction(NO_MANUAL, False)
         try:
@@ -488,16 +503,16 @@ class TelegramCommandHandler:
         if prepared is None:
             # Скрипт с таким именем не найден: ищем job (этап 4), скрипты имеют приоритет.
             if self._jobs is not None and self._jobs.get_job(name) is not None:
-                return self._manual_job(name, args, now, user_id, chat_id)
+                return self._manual_job(name, args, now, user_id, chat_id, code=code)
             self._audit_manual("manual.run_script", user_id, name, "error", detail=error or "unknown",
                                args=audit_args)
             return _Reaction(f"Ошибка: {error}.", False)
         return self._request_manual(
             prepared, now, user_id, chat_id, action="manual.run_script", audit_args=audit_args,
             kind=KIND_SCRIPT, def_id=name,
-            payload={"script": name, "args": list(args), "chat_id": chat_id, "unit": prepared.unit})
+            payload={"script": name, "args": list(args), "chat_id": chat_id, "unit": prepared.unit}, code=code)
 
-    def _manual_job(self, name: str, args: tuple[str, ...], now: datetime, user_id: int, chat_id: int) -> _Reaction:
+    def _manual_job(self, name: str, args: tuple[str, ...], now: datetime, user_id: int, chat_id: int, *, code: str | None = None) -> _Reaction:
         """`/run <job>`: executor, not systemd-run; confirmation per telegram.manual.confirm (spec §5.5, §10.2)."""
         assert self._jobs is not None and self._manual is not None
         job_audit_args = {"job": _audit_safe(name)}
@@ -512,7 +527,11 @@ class TelegramCommandHandler:
         if job is not None and not job.enabled:
             self._audit_manual("manual.run_job", user_id, name, "denied", detail="disabled", args=job_audit_args)
             return _Reaction(f"Ошибка: job «{name}» отключён в конфигурации.", False)
-        if not self._manual.confirm_required():
+        if self._manual.otp_enabled():
+            if code is None or not OtpRepo(self._db).consume(code, user_id=user_id, now=now):
+                self._audit_manual("otp.denied", user_id, "manual", "denied")
+                return _Reaction("Ошибка: код недействителен или исчерпан.", False)
+        if self._manual.otp_enabled() or not self._manual.confirm_required():
             try:
                 run_id = self._jobs.run_manually(name, actor="user", actor_id=str(user_id))
             except JobOverlapError as exc:
@@ -569,7 +588,7 @@ class TelegramCommandHandler:
 
         return run
 
-    def _manual_shell(self, rest: str, now: datetime, user_id: int, chat_id: int) -> _Reaction:
+    def _manual_shell(self, rest: str, now: datetime, user_id: int, chat_id: int, *, code: str | None = None) -> _Reaction:
         if not self._manual_ready():
             return _Reaction(NO_MANUAL, False)
         command = rest.strip()
@@ -587,13 +606,20 @@ class TelegramCommandHandler:
         return self._request_manual(
             prepared, now, user_id, chat_id, action="manual.shell", audit_args=audit_args,
             kind=KIND_SHELL, def_id="shell",
-            payload={"command": command, "chat_id": chat_id, "unit": prepared.unit})
+            payload={"command": command, "chat_id": chat_id, "unit": prepared.unit}, code=code)
 
     def _request_manual(
         self, prepared: PreparedCommand, now: datetime, user_id: int, chat_id: int, *,
         action: str, audit_args: dict[str, Any], kind: str, def_id: str, payload: dict[str, Any],
+        code: str | None = None,
     ) -> _Reaction:
-        if not self._manual.confirm_required():
+        if self._manual.otp_enabled():
+            if len(self._tasks) >= MAX_MANUAL_RUNNING:
+                return _Reaction("Ошибка: слишком много выполняющихся команд.", False)
+            if code is None or not OtpRepo(self._db).consume(code, user_id=user_id, now=now):
+                self._audit_manual("otp.denied", user_id, "manual", "denied")
+                return _Reaction("Ошибка: код недействителен или исчерпан.", False)
+        if self._manual.otp_enabled() or not self._manual.confirm_required():
             if len(self._tasks) >= MAX_MANUAL_RUNNING:
                 self._audit_manual(action, user_id, prepared.target, "denied", detail="busy", args=audit_args)
                 return _Reaction(f"Ошибка: уже выполняется {MAX_MANUAL_RUNNING} ручные команды, подождите.", False)
@@ -640,6 +666,8 @@ class TelegramCommandHandler:
     ) -> _Reaction:
         if not self._manual_ready():
             return _Reaction(NO_MANUAL, False)
+        if word == "approve" and self._manual.otp_enabled():
+            return _Reaction("Ошибка: требуется новая команда с кодом доступа.", False)
         confirmation = self._confirmations.get(confirmation_id)
         if confirmation is None:
             return _Reaction(f"Ошибка: подтверждение #{confirmation_id} не найдено.", False)

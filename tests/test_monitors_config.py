@@ -84,6 +84,10 @@ ALL_TYPES = """monitors:
   - id: lan-gateway
     type: ping_check
     params: {host: 192.168.1.1, count: 2, timeout: 3s}
+  - id: ups-battery
+    type: ups_nut
+    params: {ups: powercom, host: 127.0.0.1, port: 3493}
+    thresholds: {warn: 40, crit: 20}
 """
 
 
@@ -96,7 +100,8 @@ def test_all_types_parse_with_defaults(tmp_path):
     monitors = load(tmp_path, ALL_TYPES)
     assert [m.id for m in monitors] == [
         "disk-root", "memory-used", "load-15", "cpu-temp", "failed-units", "nginx-active",
-        "journal-errs", "web", "gateway-tcp", "battery", "backup-age", "tailscale", "lan-gateway"]
+        "journal-errs", "web", "gateway-tcp", "battery", "backup-age", "tailscale", "lan-gateway",
+        "ups-battery"]
     by_id = {m.id: m for m in monitors}
     assert by_id["disk-root"].debounce == "2m" and by_id["disk-root"].hysteresis == 2
     assert by_id["nginx-active"].interval == "30s"
@@ -107,6 +112,9 @@ def test_all_types_parse_with_defaults(tmp_path):
     assert by_id["web"].params.expected_status == 204
     assert by_id["lan-gateway"].params.count == 2 and by_id["lan-gateway"].params.timeout == "3s"
     assert by_id["tailscale"].params.required_peers == ["home-server", "router", "100.64.0.1"]
+    assert by_id["ups-battery"].params.ups == "powercom"
+    assert by_id["ups-battery"].params.host == "127.0.0.1"
+    assert by_id["ups-battery"].params.port == 3493
     # defaults come from policy when the monitor leaves the field out
     snapshot = ConfigLoader(tmp_path).load_initial()
     policy = snapshot.policy
@@ -119,6 +127,7 @@ def test_all_types_parse_with_defaults(tmp_path):
     # numeric thresholds and direction
     assert numeric_thresholds(by_id["disk-root"]) == (85.0, 95.0)
     assert numeric_thresholds(by_id["backup-age"]) == (26 * 3600.0, 50 * 3600.0)
+    assert numeric_thresholds(by_id["ups-battery"]) == (40.0, 20.0)
     assert numeric_thresholds(by_id["nginx-active"]) is None
 
 
@@ -173,6 +182,11 @@ def test_structural_errors_are_reported(tmp_path, yaml_text, needle):
     ("monitors:\n  - id: mon\n    type: disk_usage\n    params: {path: /}\n    thresholds: {warn: 80, crit: .inf}\n", "finite"),
     ("monitors:\n  - id: mon\n    type: battery\n    thresholds: {warn: -inf, crit: 10}\n", "finite"),
     ("monitors:\n  - id: mon\n    type: tcp_check\n    params: {host: \"-bad\", port: 1}\n", "hostname or IP"),
+    ("monitors:\n  - id: mon\n    type: ups_nut\n    params: {ups: \"-bad\"}\n", "dash"),
+    ("monitors:\n  - id: mon\n    type: ups_nut\n    params: {ups: \"a@b\"}\n", "UPS name"),
+    ("monitors:\n  - id: mon\n    type: ups_nut\n    params: {host: \"-bad\"}\n", "hostname or IP"),
+    ("monitors:\n  - id: mon\n    type: ups_nut\n    params: {port: 0}\n", "port"),
+    ("monitors:\n  - id: mon\n    type: ups_nut\n    thresholds: {warn: 20, crit: 40}\n", "warn >= crit"),
     ("monitors:\n  - id: mon\n    type: tcp_check\n    params: {host: host, port: 0}\n", "port"),
     ("monitors:\n  - id: mon\n    type: tcp_check\n    params: {host: host, port: 70000}\n", "port"),
     ("monitors:\n  - id: mon\n    type: ping_check\n    params: {host: host, count: 0}\n", "count"),
@@ -198,7 +212,8 @@ def test_optional_params_can_be_omitted(tmp_path):
                               "  - id: failed-mon\n    type: systemd_failed\n    thresholds: {warn: 1, crit: 2}\n"
                               "  - id: journal-mon\n    type: journal_errors\n    thresholds: {warn: 1, crit: 2}\n"
                               "  - id: tail-mon\n    type: tailscale_status\n"
-                              "  - id: battery-mon\n    type: battery\n    thresholds: {warn: 30, crit: 10}\n")
+                              "  - id: battery-mon\n    type: battery\n    thresholds: {warn: 30, crit: 10}\n"
+                              "  - id: ups-mon\n    type: ups_nut\n")
     by_id = {monitor.id: monitor for monitor in monitors}
     assert by_id["load-mon"].params.period == "1m"
     assert by_id["temp-mon"].params.chip is None and by_id["temp-mon"].params.sensor is None
@@ -206,6 +221,9 @@ def test_optional_params_can_be_omitted(tmp_path):
     assert by_id["journal-mon"].params.window == "5m" and by_id["journal-mon"].params.priority == "err"
     assert by_id["tail-mon"].params.required_peers == []
     assert by_id["battery-mon"].params.model_dump() == {}
+    assert by_id["ups-mon"].params.ups == "ups" and by_id["ups-mon"].params.host == "127.0.0.1"
+    assert by_id["ups-mon"].params.port is None and by_id["ups-mon"].thresholds is None
+    assert numeric_thresholds(by_id["ups-mon"]) is None
 
 
 @pytest.mark.parametrize("policy_yaml, needle", [

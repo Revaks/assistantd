@@ -266,6 +266,68 @@ async def test_battery_lower_is_worse_and_power_plugged(monkeypatch):
         await checks.check_battery(monitor, ctx())
 
 
+async def test_ups_nut_online_battery_tokens_and_thresholds():
+    calls = []
+    monitor = mon(type="ups_nut", params={"ups": "ups"}, thresholds={"warn": 40, "crit": 20})
+
+    async def answer(status, charge="100"):
+        stdout = (f"ups.status: {status}\nbattery.charge: {charge}\nups.load: 12\n"
+                  "battery.voltage: 27.4\nbattery.runtime: Basic\n")
+        return await checks.check_ups_nut(monitor, ctx(run_command=command(stdout=stdout, calls=calls)))
+
+    online = await answer("OL")
+    assert (online.raw_status, online.value) == (OK, 100.0)
+    assert calls[0][0] == ["upsc", "ups@127.0.0.1"]
+    assert online.details == {
+        "ups": "ups", "host": "127.0.0.1", "status": "OL", "status_flags": ["OL"], "unknown_flags": [],
+        "status_level": OK, "charge": 100.0, "load": 12.0, "voltage": 27.4}
+    assert "работает от сети" in online.summary and "100%" in online.summary
+
+    battery = await answer("OB", "100")          # a full battery still critical while on battery
+    assert (battery.raw_status, battery.details["status_level"]) == (CRIT, CRIT)
+    assert "работает от батареи" in battery.summary
+    low_battery = await answer("OB LB")
+    assert low_battery.raw_status == CRIT and "низкий заряд" in low_battery.summary
+    charging = await answer("OL CHR")
+    assert charging.raw_status == OK and charging.details["status_flags"] == ["OL", "CHR"]
+    replace = await answer("OL RB")
+    assert (replace.raw_status, replace.details["status_level"]) == (WARN, WARN)
+    overload = await answer("OL OVER")
+    assert overload.raw_status == WARN
+    unknown = await answer("OL FOO")
+    assert (unknown.raw_status, unknown.details["unknown_flags"]) == (OK, ["FOO"])
+    warn_charge = await answer("OL", "35")
+    assert (warn_charge.raw_status, warn_charge.value, warn_charge.details["status_level"]) == (WARN, 35.0, OK)
+    crit_charge = await answer("OL", "15")
+    assert (crit_charge.raw_status, crit_charge.value) == (CRIT, 15.0)
+    assert "низкий заряд" in crit_charge.summary
+
+
+async def test_ups_nut_missing_charge_port_and_failures():
+    calls = []
+    monitor = mon(type="ups_nut", params={"ups": "main", "host": "10.0.0.2", "port": 3500},
+                  thresholds={"warn": 40, "crit": 20})
+    stdout = "ups.status: OL\nbattery.runtime: Basic\nbattery.charge: n/a\n"
+    result = await checks.check_ups_nut(monitor, ctx(run_command=command(stdout=stdout, calls=calls)))
+    assert (result.raw_status, result.value) == (OK, None)
+    assert result.details["charge"] is None and result.details["load"] is None
+    assert result.details["voltage"] is None and result.details["port"] == 3500
+    assert calls[0] == (["upsc", "main@10.0.0.2:3500"], 5.0)
+    assert "заряд" not in result.summary
+    no_charge = await checks.check_ups_nut(
+        monitor, ctx(run_command=command(stdout="ups.status: OB\n")))
+    assert (no_charge.raw_status, no_charge.value) == (CRIT, None)
+
+    with pytest.raises(RuntimeError, match="not available"):
+        await checks.check_ups_nut(monitor, ctx(run_command=command(returncode=1, stderr="not available")))
+    with pytest.raises(RuntimeError, match="пустой вывод"):
+        await checks.check_ups_nut(monitor, ctx(run_command=command(stdout="")))
+    with pytest.raises(RuntimeError, match="разобрать"):
+        await checks.check_ups_nut(monitor, ctx(run_command=command(stdout="garbage without colon\n")))
+    with pytest.raises(RuntimeError, match="ups.status"):
+        await checks.check_ups_nut(monitor, ctx(run_command=command(stdout="battery.charge: 100\n")))
+
+
 async def test_file_age_missing_and_thresholds(tmp_path):
     path = tmp_path / "backup.tar"
     path.write_text("x")
@@ -369,7 +431,7 @@ async def test_ping_check_ok_unreachable_and_permission_error():
 async def test_run_check_dispatches_every_type():
     assert set(checks.CHECKS) == {
         "disk_usage", "memory", "load", "temperature", "systemd_failed", "service_active", "journal_errors",
-        "http_check", "tcp_check", "battery", "file_age", "tailscale_status", "ping_check"}
+        "http_check", "tcp_check", "battery", "file_age", "tailscale_status", "ping_check", "ups_nut"}
     monitor = mon(type="http_check", params={"url": "http://127.0.0.1:9/x"})
     result = await checks.run_check(monitor, ctx(http_get=http_answer(200, 1.0)))
     assert result.raw_status == OK

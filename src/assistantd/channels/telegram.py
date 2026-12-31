@@ -7,6 +7,8 @@ such a text may quote the request, and the request URL holds the bot token. What
 
 import asyncio
 import logging
+import re
+import os
 import time
 from typing import Any
 
@@ -159,7 +161,14 @@ class TelegramChannel:
 
     def _client(self) -> Any:
         if self._bot is None:
-            self._bot = Bot(token=self._token)         # made here, not in the constructor: nothing starts early
+            base = os.environ.get("ASSISTANTD_TELEGRAM_API_BASE", "").strip()
+            if base:
+                from aiogram.client.session.aiohttp import AiohttpSession
+                from aiogram.client.telegram import TelegramAPIServer
+                session = AiohttpSession(api=TelegramAPIServer.from_base(base))
+                self._bot = Bot(token=self._token, session=session)
+            else:
+                self._bot = Bot(token=self._token)     # made here, not in the constructor: nothing starts early
         return self._bot
 
     async def _paced(self) -> None:
@@ -212,8 +221,17 @@ class TelegramChannel:
         elif message is not None:
             sender, chat = getattr(message, "from_user", None), getattr(message, "chat", None)
             if sender is not None and chat is not None:      # a post in a channel has no user to answer
+                text = getattr(message, "text", None)
+                if (self.handler is not None and getattr(self.handler, "otp_enabled", lambda: False)()
+                        and chat.type == "private" and sender.id in self.allowed_user_ids
+                        and isinstance(text, str) and re.match(r"^\s*/(?:sh|run)(?:@\w+)?(?:\s|$)", text, re.I)
+                        and getattr(message, "message_id", None) is not None):
+                    try:
+                        await self._client().delete_message(chat_id=chat.id, message_id=message.message_id)
+                    except Exception as exc:
+                        log.warning("telegram: message could not be deleted (%s)", type(exc).__name__)
                 await self._handle(update, user_id=sender.id, chat_id=chat.id, chat_type=chat.type,
-                                   text=getattr(message, "text", None))
+                                   text=text)
 
     async def _handle(self, update: Any, **what: Any) -> None:
         if self.handler is not None:
