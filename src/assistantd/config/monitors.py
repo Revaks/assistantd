@@ -103,6 +103,16 @@ def _peer(value: str) -> str:
     return value
 
 
+def _ups_name(value: str) -> str:
+    if not value or len(value) > 256 or any(char.isspace() or ord(char) < 32 for char in value):
+        raise ValueError("expected a UPS name without spaces or control characters")
+    if any(char in value for char in "@:/"):
+        raise ValueError("expected a UPS name without '@', ':' or '/'")
+    if value.startswith("-"):
+        raise ValueError("UPS name must not start with a dash")
+    return value
+
+
 Duration = Annotated[str, AfterValidator(_positive_duration)]
 Delay = Annotated[str, AfterValidator(_non_negative_duration)]
 Hysteresis = Annotated[float, AfterValidator(_hysteresis)]
@@ -113,6 +123,7 @@ HttpUrl = Annotated[str, AfterValidator(_url)]
 Name = Annotated[str, AfterValidator(_name)]
 Label = Annotated[str, AfterValidator(_label)]
 PeerName = Annotated[str, AfterValidator(_peer)]
+UpsName = Annotated[str, AfterValidator(_ups_name)]
 Port = Annotated[int, Field(ge=1, le=65535)]
 Status = Annotated[int, Field(ge=100, le=599)]
 
@@ -214,6 +225,12 @@ class PingCheckParams(_Model):
     timeout: Duration = "2s"
 
 
+class UpsNutParams(_Model):
+    ups: UpsName = "ups"
+    host: Host = "127.0.0.1"
+    port: Port | None = None
+
+
 class MonitorBase(_Model):
     id: MonitorId
     interval: Duration | None = None
@@ -297,11 +314,17 @@ class PingCheckMonitor(MonitorBase):
     params: PingCheckParams
 
 
+class UpsNutMonitor(MonitorBase):
+    type: Literal["ups_nut"]
+    params: UpsNutParams = UpsNutParams()
+    thresholds: LowerThresholds | None = None
+
+
 MonitorConfig = Annotated[
     Union[
         DiskUsageMonitor, MemoryMonitor, LoadMonitor, TemperatureMonitor, SystemdFailedMonitor,
         ServiceActiveMonitor, JournalErrorsMonitor, HttpCheckMonitor, TcpCheckMonitor, BatteryMonitor,
-        FileAgeMonitor, TailscaleStatusMonitor, PingCheckMonitor,
+        FileAgeMonitor, TailscaleStatusMonitor, PingCheckMonitor, UpsNutMonitor,
     ],
     Field(discriminator="type"),
 ]
@@ -313,6 +336,7 @@ class MonitorsDocument(_Model):
 
 NUMERIC_TYPES = frozenset({
     "disk_usage", "memory", "load", "temperature", "systemd_failed", "journal_errors", "file_age", "battery",
+    "ups_nut",
 })
 HIGHER_IS_WORSE = frozenset({
     "disk_usage", "memory", "load", "temperature", "systemd_failed", "journal_errors", "file_age",
@@ -324,6 +348,8 @@ def numeric_thresholds(monitor: object) -> tuple[float, float] | None:
     if monitor.type not in NUMERIC_TYPES:
         return None
     thresholds = monitor.thresholds
+    if thresholds is None:
+        return None
     if isinstance(thresholds, AgeThresholds):
         return parse_duration(thresholds.warn).total_seconds(), parse_duration(thresholds.crit).total_seconds()
     return float(thresholds.warn), float(thresholds.crit)

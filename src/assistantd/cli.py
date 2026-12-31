@@ -90,6 +90,17 @@ def _parser() -> argparse.ArgumentParser:
     runs.add_argument("--limit", type=int)
     audit = commands.add_parser("audit", help="show recent audit rows")
     audit.add_argument("--limit", type=int)
+    otp = commands.add_parser("otp", help="manage manual access codes")
+    osub = otp.add_subparsers(dest="otp_command", required=True)
+    gen = osub.add_parser("generate")
+    gen.add_argument("--count", type=int, default=1)
+    gen.add_argument("--uses", type=int, default=30)
+    gen.add_argument("--ttl", default="24h")
+    gen.add_argument("--label", default="")
+    osub.add_parser("list")
+    osub.add_parser("status")
+    revoke = osub.add_parser("revoke")
+    revoke.add_argument("id", type=int)
     commands.add_parser("reload", help="reload the configuration")
     commands.add_parser("doctor", help="check every part of the daemon")
     return parser
@@ -286,6 +297,24 @@ def main(argv: list[str] | None = None, *, client_factory: Any = None) -> int:
             return _runs(args, client)
         if args.command == "audit":
             return _audit(args, client)
+        if args.command == "otp":
+            if args.otp_command == "generate":
+                from .timeutil import parse_duration
+                try:
+                    ttl = int(parse_duration(args.ttl).total_seconds())
+                except ValueError as exc:
+                    print(f"assistant: {exc}", file=sys.stderr)
+                    return 2
+                result = client.call("otp.generate", {"count": args.count, "uses": args.uses,
+                                                       "ttl_seconds": ttl, "label": args.label})
+                for code in result["codes"]:
+                    print(code)
+            elif args.otp_command == "revoke":
+                client.call("otp.revoke", {"id": args.id})
+                print("ok")
+            else:
+                print(json.dumps(client.call("otp." + args.otp_command), ensure_ascii=False, indent=2))
+            return 0
         if args.command == "reload":
             print(client.call("config.reload").get("config_hash", ""))
             return 0

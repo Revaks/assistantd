@@ -1730,3 +1730,16 @@ async def test_stage6_doctor_reports_socket_permissions_and_disk_drift(tmp_path)
         assert p.socket_path.stat().st_mode & 0o777 == 0o666
     finally:
         await stopped(d)
+
+async def test_otp_rpc_is_only_available_on_actual_unix_endpoint(tmp_path):
+    p = paths(tmp_path)
+    d = Daemon(p, outbox_transports={'desktop': FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        generated = await rpc(p.socket_path, 'otp.generate')
+        assert len(generated['result']['codes']) == 1
+        request = json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'otp.generate', 'params': {}})
+        remote = json.loads(await d._dispatcher.handle_line(request))
+        assert remote['error']['code'] == -32601
+    finally:
+        await stopped(d)

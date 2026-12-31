@@ -295,6 +295,10 @@ ALL_MONITOR_TYPES = """monitors:
   - id: tail
     type: tailscale_status
     params: {}
+  - id: ups
+    type: ups_nut
+    params: {ups: ups}
+    thresholds: {warn: 40, crit: 20}
 """
 
 
@@ -312,6 +316,8 @@ async def test_doctor_checks_journal_sensors_ping_and_tailscale_when_configured(
             return CommandResult(0, "time=1.2 ms\n", "")
         if argv[0] == "tailscale":
             return CommandResult(0, json.dumps({"BackendState": "Running", "Peer": {}}), "")
+        if argv[0].endswith("upsc"):
+            return CommandResult(0, "ups.status: OL\nbattery.charge: 100\nups.load: 10\n", "")
         raise AssertionError(argv)
 
     monkeypatch.setattr(monitor_checks, "run_command", healthy_run)
@@ -323,7 +329,8 @@ async def test_doctor_checks_journal_sensors_ping_and_tailscale_when_configured(
     await d.start()
     try:
         checks = await d.run_doctor()
-        assert [check["name"] for check in checks] == BASELINE_CHECKS + ["journal", "sensors", "ping", "tailscale"]
+        assert [check["name"] for check in checks] == BASELINE_CHECKS + ["journal", "sensors", "ping", "tailscale",
+                                                                           "ups_nut"]
         by_name = {check["name"]: check for check in checks}
         assert all(check["ok"] for check in checks), checks
         assert by_name["journal"]["detail"] == "system journal readable"
@@ -331,8 +338,10 @@ async def test_doctor_checks_journal_sensors_ping_and_tailscale_when_configured(
         assert "battery 80%" in by_name["sensors"]["detail"]
         assert by_name["ping"]["detail"] == "ping works"
         assert by_name["tailscale"]["detail"] == "state=Running"
+        assert by_name["ups_nut"]["detail"] == "ups@127.0.0.1 ok"
         assert any(argv and argv[0] == "ping" for argv in calls)
         assert any(argv and argv[0] == "tailscale" for argv in calls)
+        assert any(argv and argv[0].endswith("upsc") and argv[1] == "ups@127.0.0.1" for argv in calls)
         journal_args = [argv for argv in calls if argv and argv[0] == "journalctl"]
         assert journal_args and all("--system" in argv and "--quiet" not in argv for argv in journal_args)
 
@@ -349,6 +358,8 @@ async def test_doctor_checks_journal_sensors_ping_and_tailscale_when_configured(
                 return CommandResult(2, "", "ping: socket: Operation not permitted")
             if argv[0] == "tailscale":
                 return CommandResult(1, "", "not logged in")
+            if argv[0].endswith("upsc"):
+                return CommandResult(1, "", f"upsd unavailable {secret}")
             raise AssertionError(argv)
 
         monkeypatch.setattr(monitor_checks, "run_command", broken_run)
@@ -363,7 +374,23 @@ async def test_doctor_checks_journal_sensors_ping_and_tailscale_when_configured(
         assert "battery not found" in checks["sensors"]["detail"]
         assert checks["ping"] == {"name": "ping", "ok": False, "detail": "ping: socket: Operation not permitted"}
         assert checks["tailscale"] == {"name": "tailscale", "ok": False, "detail": "not logged in"}
+        assert checks["ups_nut"]["ok"] is False
+        assert "upsd unavailable" in checks["ups_nut"]["detail"]
+        assert secret not in checks["ups_nut"]["detail"] and "***" in checks["ups_nut"]["detail"]
         assert all(checks[name]["ok"] for name in BASELINE_CHECKS)
+    finally:
+        await stopped(d)
+
+
+async def test_doctor_reports_missing_upsc(tmp_path, monkeypatch):
+    p = paths(tmp_path)
+    write_config(p, "monitors:\n  - id: ups\n    type: ups_nut\n", policy_yaml="desktop:\n  enabled: false\n")
+    monkeypatch.setattr(daemon_module.shutil, "which", lambda name: None)
+    d = Daemon(p, outbox_transports={"desktop": FakeTransport()}, notify=lambda s: None)
+    await d.start()
+    try:
+        checks = {check["name"]: check for check in await d.run_doctor()}
+        assert checks["ups_nut"]["ok"] is False and "upsc" in checks["ups_nut"]["detail"]
     finally:
         await stopped(d)
 

@@ -99,7 +99,7 @@ def test_migrations_create_full_schema_and_are_idempotent(tmp_path):
     assert EXPECTED <= tables_
     apply_migrations(db.conn)  # idempotent
     v = db.conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-    assert v == 1
+    assert v == LATEST_SCHEMA_VERSION
 
 
 def test_newer_schema_is_rejected(tmp_path):
@@ -139,7 +139,7 @@ def test_transaction_rolls_back_nested_savepoint(tmp_path):
 
 def test_schema_has_exactly_the_twelve_spec_tables_with_exact_columns(tmp_path):
     conn = open_db(tmp_path).conn
-    assert tables(conn) - {"sqlite_sequence"} == EXPECTED == set(SPEC_COLUMNS)
+    assert tables(conn) - {"sqlite_sequence", "otp_codes", "otp_failures", "otp_locks"} == EXPECTED == set(SPEC_COLUMNS)
     for table, columns in SPEC_COLUMNS.items():
         assert [row[1] for row in conn.execute(f"PRAGMA table_info({table})")] == columns, table
 
@@ -216,7 +216,7 @@ def test_reminder_ids_are_never_reused(tmp_path):
 
 def test_migrations_are_contiguous_and_end_at_the_latest_version():
     versions = [migration.version for migration in MIGRATIONS]
-    assert versions == list(range(1, LATEST_SCHEMA_VERSION + 1)) == [1]
+    assert versions == list(range(1, LATEST_SCHEMA_VERSION + 1)) == [1, 2]
 
 
 def test_failed_migration_is_not_recorded_and_can_be_retried(tmp_path, monkeypatch):
@@ -236,7 +236,7 @@ def test_failed_migration_is_not_recorded_and_can_be_retried(tmp_path, monkeypat
 
 
 def test_migration_records_the_applied_at_timestamp(tmp_path):
-    row = open_db(tmp_path).conn.execute("SELECT version, applied_at FROM schema_migrations").fetchone()
+    row = open_db(tmp_path).conn.execute("SELECT version, applied_at FROM schema_migrations ORDER BY version DESC LIMIT 1").fetchone()
     assert row[0] == LATEST_SCHEMA_VERSION
     assert len(row[1]) == 24 and row[1].endswith("Z") and row[1][10] == "T"
 

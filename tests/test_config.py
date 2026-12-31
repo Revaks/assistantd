@@ -130,7 +130,8 @@ def test_defaults_follow_spec_section_5_2(tmp_path):
     }
     assert policy.llm.model_dump() == {
         "enabled": False, "base_url": "http://127.0.0.1:11434", "model": "qwen2.5:7b-instruct",
-        "timeout": "30s", "max_tool_calls_per_request": 8, "confirm_mutating": True,
+        "timeout": "30s", "think": None, "num_ctx": None, "num_predict": None,
+        "max_tool_calls_per_request": 8, "confirm_mutating": True,
     }
 
 

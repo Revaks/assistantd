@@ -225,6 +225,9 @@ class LlmService:
             "model": llm.model,
             "base_url": llm.base_url,
             "timeout": llm.timeout,
+            "think": llm.think,
+            "num_ctx": llm.num_ctx,
+            "num_predict": llm.num_predict,
             "confirm_mutating": self._confirm_required(),
         }
 
@@ -237,7 +240,8 @@ class LlmService:
             return self._provider_factory(config)
         if self._provider is not None:
             return self._provider
-        return OllamaProvider(config.base_url, config.model, config.timeout)
+        return OllamaProvider(config.base_url, config.model, config.timeout, think=config.think,
+                              num_ctx=config.num_ctx, num_predict=config.num_predict)
 
     # --- the conversation -------------------------------------------------------
 
@@ -586,6 +590,9 @@ class LlmService:
                 raise _ToolError(redact_text(str(exc))) from None
             return {"id": reminder.id, "status": reminder.status, "due_at": format_utc(reminder.due_at)}
         if name == "jobs_run":
+            telegram = self._loader.snapshot.policy.telegram
+            if telegram is not None and telegram.manual.otp.enabled:
+                raise _ToolError("запуск через LLM отключён: используйте /run с кодом доступа")
             if self._jobs is None:
                 raise _ToolError("jobs не подключены")
             try:

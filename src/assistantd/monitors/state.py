@@ -18,7 +18,7 @@ from ..config.monitors import (
 )
 from ..store.monitors import MonitorState
 from ..timeutil import format_utc, parse_duration
-from .checks import CRIT, ERROR, OK, WARN, CheckResult
+from .checks import CRIT, ERROR, OK, WARN, CheckResult, worse_level
 
 UNKNOWN = "unknown"
 ACTIVE_STATES = (WARN, CRIT, UNKNOWN)
@@ -79,6 +79,20 @@ def compute_level(
 
 
 def target_state(monitor: MonitorConfig, result: CheckResult, current: str) -> str:
+    if monitor.type == "ups_nut":
+        # The check reports the status-token level separately so a battery charge threshold
+        # can only make things worse: running on battery stays crit even at 100% charge.
+        token_level = result.details.get("status_level") if isinstance(result.details, dict) else None
+        if token_level not in (OK, WARN, CRIT):
+            token_level = result.raw_status if result.raw_status in (OK, WARN, CRIT) else CRIT
+        thresholds = numeric_thresholds(monitor)
+        if result.value is None or thresholds is None:
+            return token_level
+        warn, crit = thresholds
+        charge_level = compute_level(
+            float(result.value), warn, crit, higher_is_worse=False,
+            current=current, hysteresis=float(monitor.hysteresis))
+        return worse_level(token_level, charge_level)
     if monitor.type in NUMERIC_TYPES:
         if result.value is None:
             return result.raw_status if result.raw_status in (OK, WARN, CRIT) else CRIT
