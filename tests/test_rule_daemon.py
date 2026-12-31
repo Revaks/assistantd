@@ -208,8 +208,12 @@ async def test_disk_event_runs_cleanup_rule_once_with_script_and_notifications(t
             return rows and rows[0]["status"] == "succeeded"
 
         await until(done, what="the cleanup rule to succeed")
-        await until(lambda: any("disk" in item.get("text", "") for item in tr.sent),
-                    what="the rule notifications")
+        # A monitor alert can contain "disk" before either rule notification
+        # has been delivered. Wait for the two messages we actually assert.
+        await until(lambda: any("cleanup" in item.get("text", "") and "disk " in item.get("text", "")
+                                for item in tr.sent)
+                    and any("done 0" in item.get("text", "") for item in tr.sent),
+                    what="both rule notifications")
         runs = db_rows(p, "SELECT * FROM runs ORDER BY rowid")
         assert len(runs) == 1
         run = runs[0]

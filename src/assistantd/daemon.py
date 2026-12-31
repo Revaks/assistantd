@@ -30,6 +30,7 @@ from .channels.telegram_commands import (
 )
 from .channels.unix_server import UnixRpcServer
 from .config.loader import CONFIG_FILES, ConfigError, ConfigLoader, ConfigSnapshot
+from .diagnostics import Check, check as _check, check_config, check_execution_tools, private_path_problem, recent_errors, safe_detail
 from .executor.service import RunExecutor
 from .housekeeping import Housekeeping
 from .jobs.service import JobService
@@ -65,14 +66,6 @@ SHUTDOWN_CANCEL_WAIT = 1.0         # once cancelled, a worker gets this long to 
 LOCK_FILE = "daemon.lock"           # one daemon per data directory
 FIRST_STARTED_KEY = "first_started_at"
 CLEAN_SHUTDOWN_KEY = "last_shutdown_clean"
-
-# A check of the doctor and what it says: the name a person reads, whether it passed, the detail.
-Check = dict[str, Any]
-
-
-def _check(name: str, ok: bool, detail: str) -> Check:
-    return {"name": name, "ok": bool(ok), "detail": detail}
-
 
 def _error_text(exc: BaseException) -> str:
     return redact_text(f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__)
@@ -152,6 +145,7 @@ class Daemon:
         self._outbox_task: asyncio.Task[None] | None = None
         self._housekeeping_task: asyncio.Task[None] | None = None
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._fatal_worker_error: str | None = None
         self._stop_event = asyncio.Event()
         self._stop_task: asyncio.Task[None] | None = None
         self._start_done = asyncio.Event()
@@ -328,15 +322,7 @@ class Daemon:
 
     def _interrupt_unfinished(self, now: datetime) -> int:
         """Mark the runs an earlier life left unfinished; return how many there were."""
-        conn = self._db.conn
-        with self._db.transaction():
-            conn.execute(
-                "UPDATE run_steps SET status = 'failed', error = 'interrupted' "
-                "WHERE finished_at IS NULL AND run_id IN (SELECT id FROM runs WHERE status IN ('queued', 'running'))")
-            cursor = conn.execute(
-                "UPDATE runs SET status = 'interrupted', finished_at = ?, error = 'interrupted' "
-                "WHERE status IN ('queued', 'running')", (format_utc(now),))
-            return cursor.rowcount
+        return RunRepo(self._db).interrupt_unfinished(now)
 
     def _build_channels(self) -> None:
         self._desktop = DesktopChannel(enabled=self._desktop_enabled)
@@ -347,7 +333,8 @@ class Daemon:
         transports.update(self._injected)                # what the caller gave replaces the transport of that channel
         self._outbox_sender = OutboxSender(db=self._db, repo=self._outbox_repo, transports=transports,
                                            audit=self._audit,
-                                           fault_checker=lambda channel: self._faults.get(channel, False))
+                                           fault_checker=lambda channel: self._faults.get(channel, False),
+                                           channel_paused=lambda channel: channel == "telegram" and not self._telegram_on())
 
     def _make_telegram(self) -> None:
         policy = self._snapshot.policy.telegram
@@ -460,12 +447,36 @@ class Daemon:
     # --- run and stop --------------------------------------------------------
 
     async def run(self) -> None:
-        """Start and serve until `stop()`."""
+        """Start and serve until stop, or fail closed if a core worker dies."""
         await self.start()
+        stop_wait = asyncio.create_task(self._stop_event.wait())
         try:
-            await self._stop_event.wait()
+            tasks = self._core_tasks()
+            done, _ = await asyncio.wait([stop_wait, *tasks.values()], return_when=asyncio.FIRST_COMPLETED)
+            if not self._stop_event.is_set():
+                self._worker_failed([name for name, task in tasks.items() if task in done])
         finally:
+            stop_wait.cancel()
             await self.stop()
+        if self._fatal_worker_error is not None:
+            raise RuntimeError(self._fatal_worker_error)
+
+    def _core_tasks(self) -> dict[str, asyncio.Task[None]]:
+        tasks = {name: task for name, task in (
+            ("scheduler", self._scheduler_task), ("outbox", self._outbox_task),
+            ("housekeeping", self._housekeeping_task), ("watchdog", self._watchdog_task))
+                 if task is not None}
+        if self._executor is not None:
+            tasks.update({f"executor-{i}": task for i, task in enumerate(self._executor.running_tasks(), 1)})
+        return tasks
+
+    def _worker_failed(self, names: list[str]) -> None:
+        for name, task in self._core_tasks().items():
+            if name in names and task.done() and not task.cancelled():
+                task.exception()  # retrieve without logging exception text (may contain credentials)
+        self._fatal_worker_error = "core worker stopped unexpectedly: " + ", ".join(names)
+        log.critical("assistantd: %s", self._fatal_worker_error)
+        self._stop_event.set()
 
     async def stop(self) -> None:
         """Stop the daemon: no new commands, the workers ended, the clean marker stored, the database closed.
@@ -530,7 +541,7 @@ class Daemon:
             if self._db is not None:
                 try:
                     if self._meta is not None:
-                        self._meta.set(CLEAN_SHUTDOWN_KEY, "1")
+                        self._meta.set(CLEAN_SHUTDOWN_KEY, "0" if self._fatal_worker_error else "1")
                 except Exception:
                     log.exception("assistantd: the clean shutdown marker could not be stored")
                 finally:
@@ -672,7 +683,10 @@ class Daemon:
         if old.policy.network.http != snapshot.policy.network.http or old.api_token != snapshot.api_token:
             await self._restart_http(snapshot)
         if self._telegram_changed(old, snapshot):
-            await self._restart_telegram(snapshot)
+            try:
+                await self._restart_telegram(snapshot)
+            finally:
+                self._wake_outbox()  # a paused Telegram queue may now have a transport
 
     def _telegram_changed(self, old: ConfigSnapshot, new: ConfigSnapshot) -> bool:
         old_enabled = old.policy.telegram is not None and old.telegram_token is not None
@@ -844,6 +858,13 @@ class Daemon:
     async def _watchdog(self) -> None:
         while True:
             await asyncio.sleep(WATCHDOG_INTERVAL)
+            if self._stop_event.is_set():
+                return
+            stopped = [name for name, task in self._core_tasks().items() if task.done()]
+            if stopped:
+                # Do not advertise a live service that no longer schedules or delivers work.
+                self._worker_failed(stopped)
+                return
             self._notify("WATCHDOG=1")
             self._expire_manual_confirmations()
 
@@ -868,7 +889,7 @@ class Daemon:
             raise RuntimeError("the daemon is not running")
         snapshot = self._snapshot
         checks = [
-            _check("config", True, snapshot.config_hash),
+            check_config(self._loader, snapshot),
             self._check_database(),
             self._check_scripts(snapshot),
             self._check_api_token(snapshot),
@@ -876,16 +897,48 @@ class Daemon:
             await self._check_telegram(),
             self._check_desktop(),
             self._check_outbox(),
+            await self._check_socket(),
+            self._check_workers(),
+            recent_errors(self._db, snapshot),
         ]
+        execution = check_execution_tools(snapshot)
+        if execution is not None:
+            checks.append(execution)
         checks.extend(await self._check_monitor_dependencies(snapshot))
         return checks
 
     def _check_database(self) -> Check:
+        problem = private_path_problem(self._paths.data_dir, mode=0o700, kind="directory")
+        problem = problem or private_path_problem(self._paths.db_path, mode=0o600, kind="file")
+        if problem:
+            return _check("database", False, problem)
         try:
             self._db.conn.execute("SELECT 1").fetchone()
         except Exception as exc:
-            return _check("database", False, f"{type(exc).__name__}: {exc}")
+            return _check("database", False, f"query failed ({type(exc).__name__})")
         return _check("database", True, "ok")
+
+    async def _check_socket(self) -> Check:
+        problem = private_path_problem(self._paths.runtime_dir, mode=0o700, kind="directory")
+        problem = problem or private_path_problem(self._paths.socket_path, mode=0o600, kind="socket")
+        if problem:
+            return _check("socket", False, problem)
+        if self._unix_server is None or not self._unix_server.listening:
+            return _check("socket", False, "not listening")
+        try:
+            async with asyncio.timeout(2):
+                _, writer = await asyncio.open_unix_connection(str(self._paths.socket_path))
+                writer.close()
+                await writer.wait_closed()
+        except (OSError, TimeoutError) as exc:
+            return _check("socket", False, f"connection failed ({type(exc).__name__})")
+        return _check("socket", True, "listening, owner-only (0600)")
+
+    def _check_workers(self) -> Check:
+        tasks = self._core_tasks()
+        stopped = [name for name, task in tasks.items() if task.done()]
+        return _check("workers", bool(tasks) and not stopped,
+                      "stopped: " + ", ".join(stopped) if stopped else f"{len(tasks)} running")
 
     def _check_scripts(self, snapshot: ConfigSnapshot) -> Check:
         scripts = snapshot.policy.scripts
@@ -910,6 +963,8 @@ class Daemon:
         mode = stat.S_IMODE(info.st_mode)
         if mode & 0o077:
             return _check("api_token", False, f"mode {mode:04o}, expected 0600")
+        if info.st_uid != os.geteuid():
+            return _check("api_token", False, "file has wrong owner")
         try:
             token = path.read_text(encoding="utf-8").strip()
         except (OSError, UnicodeDecodeError):
@@ -922,17 +977,21 @@ class Daemon:
         http = snapshot.policy.network.http
         if not http.enabled:
             return _check("http_server", True, "disabled")
-        return _check("http_server", self._http_server is not None, f"{http.bind}:{http.port}")
+        return _check("http_server", self._http_server is not None and self._http_server.listening,
+                      f"{http.bind}:{http.port}")
 
     async def _check_telegram(self) -> Check:
         if not self._telegram_enabled:
-            return _check("telegram", True, "disabled")
+            return (_check("telegram", False, "token missing") if self._snapshot.policy.telegram is not None
+                    else _check("telegram", True, "disabled"))
         if self._telegram is None:
             return _check("telegram", False, "not running")
         try:
-            username = await self._telegram.check()
+            username = await asyncio.wait_for(self._telegram.check(), timeout=5.0)
+        except TimeoutError:
+            return _check("telegram", False, "getMe timed out")
         except Exception as exc:
-            return _check("telegram", False, str(exc))
+            return _check("telegram", False, safe_detail(str(exc), self._snapshot))
         return _check("telegram", True, username)
 
     def _check_desktop(self) -> Check:

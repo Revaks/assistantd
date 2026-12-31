@@ -50,6 +50,10 @@ class UnixRpcServer:
         self._connections: set[asyncio.Task[None]] = set()
         self._stopping = False                         # said by stop(): what comes after it is not served
 
+    @property
+    def listening(self) -> bool:
+        return self._server is not None and self._server.is_serving()
+
     async def start(self) -> None:
         """Listen on the socket; a leftover socket of an earlier run is replaced.
 

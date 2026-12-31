@@ -276,7 +276,7 @@ async def test_reload_keeps_resets_removes_and_schedules_monitors(tmp_path):
 # --- doctor ----------------------------------------------------------------
 
 
-BASELINE_CHECKS = ["config", "database", "scripts", "api_token", "http_server", "telegram", "desktop", "outbox"]
+BASELINE_CHECKS = ["config", "database", "scripts", "api_token", "http_server", "telegram", "desktop", "outbox", "socket", "workers", "recent_errors"]
 ALL_MONITOR_TYPES = """monitors:
   - id: journal
     type: journal_errors

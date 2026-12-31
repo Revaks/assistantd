@@ -76,6 +76,8 @@ curl -s -X POST http://127.0.0.1:3000/api/rpc \
 
 ## Python-демон (`assistantd`)
 
+Полная инструкция установки с нуля, диагностики, sandbox/sudoers, HTTP/Tailscale Serve, восстановления и приёмки: [этап 6 — hardening](docs/STAGE6-HARDENING.md).
+
 Установка из корня репозитория:
 
 ```sh

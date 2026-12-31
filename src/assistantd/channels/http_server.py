@@ -105,6 +105,10 @@ class HttpRpcServer:
         self._runner: web.AppRunner | None = None
         self._stop_task: asyncio.Task[None] | None = None
 
+    @property
+    def listening(self) -> bool:
+        return self._runner is not None and bool(self._runner.addresses)
+
     async def start(self) -> None:
         if self._runner is not None:
             raise RuntimeError("the HTTP server is already running")

@@ -219,6 +219,18 @@ class RunRepo:
             return None
         return self.get(row["id"])
 
+    def interrupt_unfinished(self, now: datetime) -> int:
+        """Recover abandoned runs after a restart without repeating external actions."""
+        with self._db.transaction():
+            self._db.conn.execute(
+                "UPDATE run_steps SET status = 'failed', error = 'interrupted' "
+                "WHERE finished_at IS NULL AND run_id IN "
+                "(SELECT id FROM runs WHERE status IN ('queued', 'running'))")
+            cursor = self._db.conn.execute(
+                "UPDATE runs SET status = 'interrupted', finished_at = ?, error = 'interrupted' "
+                "WHERE status IN ('queued', 'running')", (format_utc(now),))
+            return cursor.rowcount
+
     def finish(
         self, run_id: str, status: str, *, now: datetime, error: str | None = None,
         clear_started: bool = False,

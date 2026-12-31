@@ -144,12 +144,24 @@ async def stop_units(units: Sequence[str]) -> None:
         await _stop_unit(unit)
 
 
+async def _wait_main_exit(proc: asyncio.subprocess.Process, timeout: float) -> None:
+    """Wait for the main PID, not for EOF from pipes inherited by descendants.
+
+    On Python 3.12 Process.wait() can stay pending until all pipe transports
+    close, even after the subprocess has exited. The returncode is updated
+    by asyncio's child watcher independently of the pipes.
+    """
+    async with asyncio.timeout(timeout):
+        while proc.returncode is None:
+            await asyncio.sleep(0.01)
+
+
 async def _terminate(proc: asyncio.subprocess.Process, pgid: int, unit: str | None) -> None:
     if unit is not None:
         await _stop_unit(unit)       # the unit lives in the user manager, not in our process group
     _kill_group(pgid)
     try:
-        await asyncio.wait_for(proc.wait(), timeout=STOP_TIMEOUT)
+        await _wait_main_exit(proc, STOP_TIMEOUT)
     except TimeoutError:
         pass
 
@@ -183,10 +195,15 @@ async def execute_command(
 ) -> ManualOutcome:
     """Run one prepared command, bounded in time (the whole life) and output per stream."""
     started = time.monotonic()
+    loop = asyncio.get_running_loop()
     try:
-        proc = await asyncio.create_subprocess_exec(
+        # Keep the transport returned by the event loop so it can be closed
+        # explicitly on cancellation or when a stray child holds a pipe open.
+        transport, protocol = await loop.subprocess_exec(
+            lambda: asyncio.subprocess.SubprocessStreamProtocol(limit=65536, loop=loop),
             *argv, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, start_new_session=True)
+        proc = asyncio.subprocess.Process(transport, protocol, loop)
     except OSError as exc:
         program = argv[0] if argv else "команду"
         return ManualOutcome(exit_code=None, error=f"не удалось запустить {program}: {exc.strerror or type(exc).__name__}")
@@ -196,7 +213,7 @@ async def execute_command(
     timed_out = False
     try:
         try:
-            await asyncio.wait_for(proc.wait(), timeout=timeout_seconds + grace_seconds)
+            await _wait_main_exit(proc, timeout_seconds + grace_seconds)
         except TimeoutError:
             timed_out = True
             await _terminate(proc, pgid, unit)
@@ -219,6 +236,10 @@ async def execute_command(
             task.cancel()
         await asyncio.gather(out_task, err_task, return_exceptions=True)
         raise
+    finally:
+        # Closing now also disconnects pipes from descendants that escaped
+        # the process group, rather than relying on finalization after loop close.
+        transport.close()
     elapsed = time.monotonic() - started
     if not timed_out and proc.returncode is not None and proc.returncode > 0 and elapsed >= timeout_seconds:
         # systemd-run returned after the whole RuntimeMaxSec: the unit was stopped by the timeout
