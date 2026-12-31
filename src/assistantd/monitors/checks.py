@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 import shutil
@@ -35,11 +36,18 @@ from ..config.monitors import (
     TailscaleStatusMonitor,
     TemperatureMonitor,
     TcpCheckMonitor,
+    UpsNutMonitor,
     numeric_thresholds,
 )
 from ..timeutil import format_utc, parse_duration
 
 OK, WARN, CRIT, ERROR = "ok", "warn", "crit", "error"
+_LEVEL_RANK = {OK: 0, WARN: 1, CRIT: 2}
+
+
+def worse_level(first: str, second: str) -> str:
+    """The more severe of two known levels (unknown/error values rank as ok)."""
+    return first if _LEVEL_RANK.get(first, 0) >= _LEVEL_RANK.get(second, 0) else second
 
 
 @dataclass(frozen=True)
@@ -328,6 +336,117 @@ async def check_ping(monitor: PingCheckMonitor, ctx: CheckContext) -> CheckResul
     return CheckResult(ERROR, None, f"ping: {error}", {"error": error, "hint": hint})
 
 
+_UPS_CRIT_TOKENS = frozenset({"OB", "LB", "FSD", "OFF"})
+_UPS_WARN_TOKENS = frozenset({"RB", "OVER", "DISCHRG"})
+_UPS_KNOWN_TOKENS = frozenset({
+    "OL", "OB", "LB", "RB", "CHR", "DISCHRG", "BYPASS", "CAL", "OFF", "OVER", "TRIM", "BOOST", "FSD", "AL",
+})
+_UPS_REASONS = {
+    "OB": "работает от батареи",
+    "LB": "низкий заряд батареи",
+    "RB": "требуется замена батареи",
+    "OVER": "перегрузка",
+    "FSD": "принудительное отключение (FSD)",
+    "OFF": "выход выключен (OFF)",
+    "DISCHRG": "разряд батареи",
+}
+
+
+def upsc_target(monitor: UpsNutMonitor) -> str:
+    """The NUT target passed to upsc: `<ups>@<host>[:<port>]`."""
+    params = monitor.params
+    host = params.host
+    if params.port is not None:
+        host = f"[{host}]:{params.port}" if ":" in host else f"{host}:{params.port}"
+    return f"{params.ups}@{host}"
+
+
+def parse_upsc_output(text: str) -> dict[str, str]:
+    """Parse `key: value` lines printed by upsc into a mapping (blank/garbled lines are skipped)."""
+    values: dict[str, str] = {}
+    for line in text.splitlines():
+        key, separator, value = line.partition(":")
+        key = key.strip()
+        if separator and key:
+            values[key] = value.strip()
+    return values
+
+
+def _finite_float(data: dict[str, str], key: str) -> float | None:
+    raw = data.get(key)
+    if raw is None:
+        return None
+    try:
+        number = float(raw)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _ups_token_level(tokens: Sequence[str]) -> str:
+    level = OK
+    for token in tokens:
+        if token in _UPS_CRIT_TOKENS:
+            level = worse_level(level, CRIT)
+        elif token in _UPS_WARN_TOKENS:
+            level = worse_level(level, WARN)
+    return level
+
+
+async def check_ups_nut(monitor: UpsNutMonitor, ctx: CheckContext) -> CheckResult:
+    params = monitor.params
+    target = upsc_target(monitor)
+    result = await ctx.run_command(["upsc", target], ctx.timeout)
+    if result.returncode != 0:
+        detail = result.stderr.strip() or result.stdout.strip() or str(result.returncode)
+        raise RuntimeError(_safe(f"upsc {target}: {detail}"))
+    if not result.stdout.strip():
+        raise RuntimeError(_safe(f"upsc {target}: пустой вывод"))
+    data = parse_upsc_output(result.stdout)
+    if not data:
+        raise RuntimeError(_safe(f"upsc {target}: не удалось разобрать вывод"))
+    status = data.get("ups.status", "").strip()
+    if not status:
+        raise RuntimeError(_safe(f"upsc {target}: нет ups.status"))
+    tokens = status.split()
+    token_level = _ups_token_level(tokens)
+    charge = _finite_float(data, "battery.charge")
+    level = token_level
+    reasons = [
+        _UPS_REASONS[token] for token in ("OB", "LB", "RB", "OVER", "FSD", "OFF", "DISCHRG")
+        if token in tokens and not (token == "DISCHRG" and "OB" in tokens)
+    ]
+    thresholds = numeric_thresholds(monitor)
+    if charge is not None and thresholds is not None:
+        warn, crit = thresholds
+        if charge <= crit:
+            charge_level = CRIT
+        elif charge <= warn:
+            charge_level = WARN
+        else:
+            charge_level = OK
+        level = worse_level(level, charge_level)
+        if charge_level != OK and "LB" not in tokens:
+            reasons.append("низкий заряд батареи")
+    if not reasons:
+        reasons.append("работает от сети" if "OL" in tokens else f"статус {status}")
+    note = f" (заряд {charge:g}%)" if charge is not None else ""
+    details: dict[str, Any] = {
+        "ups": params.ups,
+        "host": params.host,
+        "status": status,
+        "status_flags": tokens,
+        "unknown_flags": [token for token in tokens if token not in _UPS_KNOWN_TOKENS],
+        "status_level": token_level,
+        "charge": charge,
+        "load": _finite_float(data, "ups.load"),
+        "voltage": _finite_float(data, "battery.voltage"),
+    }
+    if params.port is not None:
+        details["port"] = params.port
+    return CheckResult(level, charge, f"ИБП {params.ups}: {', '.join(reasons)}{note}", details)
+
+
 async def check_tailscale(monitor: TailscaleStatusMonitor, ctx: CheckContext) -> CheckResult:
     binary = ctx.policy.network.tailscale.bin
     result = await ctx.run_command([binary, "status", "--json"], ctx.timeout)
@@ -379,6 +498,7 @@ CHECKS: dict[str, Callable[[Any, CheckContext], Awaitable[CheckResult]]] = {
     "file_age": check_file_age,
     "tailscale_status": check_tailscale,
     "ping_check": check_ping,
+    "ups_nut": check_ups_nut,
 }
 
 

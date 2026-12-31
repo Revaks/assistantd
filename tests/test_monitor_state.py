@@ -86,6 +86,32 @@ def test_target_state_non_numeric_and_missing_value():
     assert target_state(age, res(OK, 7200.0), OK) == CRIT
 
 
+def test_target_state_ups_nut_combines_tokens_and_charge():
+    monitor = mon(type="ups_nut", params={"ups": "ups"}, thresholds={"warn": 40, "crit": 20})
+    assert target_state(monitor, res(OK, 35.0, details={"status_level": OK}), OK) == WARN
+    assert target_state(monitor, res(OK, 15.0, details={"status_level": OK}), OK) == CRIT
+    # on battery is crit regardless of the charge level
+    assert target_state(monitor, res(OK, 100.0, details={"status_level": CRIT}), OK) == CRIT
+    assert target_state(monitor, res(CRIT, None, details={"status_level": CRIT}), OK) == CRIT
+    assert target_state(monitor, res(WARN, 100.0, details={"status_level": WARN}), OK) == WARN
+    plain = mon(type="ups_nut")
+    assert target_state(plain, res(CRIT, 100.0, details={"status_level": CRIT}), OK) == CRIT
+    assert target_state(plain, res(OK, 5.0, details={"status_level": OK}), OK) == OK
+    hysteretic = mon(type="ups_nut", thresholds={"warn": 40, "crit": 20}, hysteresis=5)
+    assert target_state(hysteretic, res(CRIT, 23.0, details={"status_level": OK}), CRIT) == CRIT
+    assert target_state(hysteretic, res(WARN, 26.0, details={"status_level": OK}), CRIT) == WARN
+
+
+def test_ups_nut_on_battery_alerts_critical_even_at_full_charge():
+    monitor = mon(type="ups_nut", params={"ups": "ups"}, thresholds={"warn": 40, "crit": 20})
+    t = step(monitor, None, res(OK, 100.0, "ИБП ups: работает от батареи (заряд 100%)",
+                                {"status_level": CRIT, "status": "OB"}), T0)
+    assert t.state.status == CRIT and t.alert.severity == "critical"
+    t = step(monitor, t.state, res(OK, 100.0, "ИБП ups: работает от сети (заряд 100%)",
+                                   {"status_level": OK, "status": "OL"}), T0 + timedelta(minutes=1))
+    assert t.state.status == OK and t.alert.severity == "info"
+
+
 # --- transitions, events, alerts -------------------------------------------
 
 

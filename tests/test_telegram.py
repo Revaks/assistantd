@@ -569,3 +569,19 @@ async def test_the_bot_is_made_when_it_is_first_needed_and_only_once(tmp_path, m
     await ch.send({"text": "a", "chat_id": 1})
     assert made == [TOKEN]
     assert TOKEN not in repr(ch)
+
+async def test_access_code_message_is_deleted_even_if_handling_fails(tmp_path):
+    db = Database(tmp_path / 's.db'); db.open()
+    class Handler:
+        def otp_enabled(self): return True
+        async def handle_update(self, **kw): raise RuntimeError('failure')
+    class DeleteBot(FakeBot):
+        def __init__(self): super().__init__(); self.deleted = []
+        async def delete_message(self, **kw): self.deleted.append(kw)
+    bot = DeleteBot()
+    ch = TelegramChannel(token='t', allowed_user_ids={1}, handler=Handler(), meta=MetaRepo(db), bot=bot)
+    update = message(1, '/sh ABCD-EFGH-JKLM-NPQR uptime')
+    update.message.message_id = 42
+    with pytest.raises(RuntimeError):
+        await ch._take(update)
+    assert bot.deleted == [{'chat_id': 1, 'message_id': 42}]

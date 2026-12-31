@@ -766,3 +766,61 @@ def test_recovery_and_expiry_ignore_non_manual_confirmations(tmp_path):
     assert (s.confirmations.get(approved_rule).status, s.confirmations.get(approved_rule).resolved_at) == (APPROVED, None)
     assert audit_rows(s) == []
     assert s.outbox.count_pending() == 0
+
+async def test_access_code_runs_once_per_update_without_confirmation_or_secret_in_db(tmp_path):
+    from assistantd.store.otp import OtpRepo
+    s = build(tmp_path)
+    doc = policy_doc()
+    doc['telegram']['manual']['otp'] = {'enabled': True}
+    s.holder['policy'] = PolicyConfig.model_validate(doc)
+    code = OtpRepo(s.db).generate(count=1, uses=2, ttl_seconds=86400, label='', now=s.clock.now)[0]
+    await send(s, 100, text=f'/sh {code} echo hello')
+    await send(s, 100, text=f'/sh {code} echo hello')
+    await s.handler.wait_background()
+    assert len(s.executor.calls) == 1
+    assert OtpRepo(s.db).list(now=s.clock.now)[0]['used_count'] == 1
+    assert not any(code in str(tuple(row)) for table in ('audit_log','outbox','processed_messages') for row in s.db.conn.execute(f'SELECT * FROM {table}'))
+    assert all('inline_keyboard' not in p for p in payloads(s))
+
+
+async def test_access_code_not_spent_for_unknown_script_or_dry_run(tmp_path):
+    from assistantd.store.otp import OtpRepo
+    s = build(tmp_path)
+    doc = policy_doc(); doc['telegram']['manual']['otp'] = {'enabled': True}
+    s.holder['policy'] = PolicyConfig.model_validate(doc)
+    code = OtpRepo(s.db).generate(count=1, uses=2, ttl_seconds=86400, label='', now=s.clock.now)[0]
+    await send(s, 101, text=f'/run {code} missing')
+    doc['defaults']['dry_run'] = True
+    s.holder['policy'] = PolicyConfig.model_validate(doc)
+    await send(s, 102, text=f'/sh {code} true')
+    assert OtpRepo(s.db).list(now=s.clock.now)[0]['used_count'] == 0
+
+async def test_old_confirmation_cannot_bypass_enabled_access_codes(tmp_path):
+    s = build(tmp_path)
+    await send(s, 200, text='/sh echo hello')
+    button = payloads(s)[0]['inline_keyboard'][0][0]['callback_data']
+    doc = policy_doc(); doc['telegram']['manual']['otp'] = {'enabled': True}
+    s.holder['policy'] = PolicyConfig.model_validate(doc)
+    await send(s, 201, callback_data=button)
+    await s.handler.wait_background()
+    assert s.executor.calls == []
+    assert 'код' in texts(s)[-1]
+
+async def test_job_requires_code_and_consumes_it(tmp_path):
+    from assistantd.store.otp import OtpRepo
+    s = build(tmp_path)
+    doc = policy_doc(); doc['telegram']['manual']['otp'] = {'enabled': True}
+    s.holder['policy'] = PolicyConfig.model_validate(doc)
+    class Jobs:
+        calls = []
+        def get_job(self, name): return SimpleNamespace(enabled=True) if name == 'daily' else None
+        def run_manually(self, name, **kwargs): self.calls.append(name); return 'run-1'
+        async def wait_for_run(self, *args, **kwargs): return None
+    jobs = Jobs(); s.handler._jobs = jobs
+    code = OtpRepo(s.db).generate(count=1, uses=2, ttl_seconds=86400, label='', now=s.clock.now)[0]
+    await send(s, 301, text='/run invalid daily')
+    assert jobs.calls == []
+    await send(s, 302, text=f'/run {code} daily')
+    await s.handler.wait_background()
+    assert jobs.calls == ['daily']
+    assert OtpRepo(s.db).list(now=s.clock.now)[0]['used_count'] == 1
