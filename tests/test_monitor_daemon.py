@@ -321,6 +321,9 @@ async def test_doctor_checks_journal_sensors_ping_and_tailscale_when_configured(
         raise AssertionError(argv)
 
     monkeypatch.setattr(monitor_checks, "run_command", healthy_run)
+    real_which = daemon_module.shutil.which
+    monkeypatch.setattr(daemon_module.shutil, "which",
+                        lambda name: "/test/bin/upsc" if name == "upsc" else real_which(name))
     monkeypatch.setattr(monitor_checks.psutil, "sensors_temperatures",
                         lambda: {"coretemp": [SimpleNamespace(label="Package id 0", current=50.0)]})
     monkeypatch.setattr(monitor_checks.psutil, "sensors_battery",
